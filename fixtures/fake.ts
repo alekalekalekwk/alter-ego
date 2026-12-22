@@ -6,6 +6,7 @@ import { Chat } from "../server/chat.ts";
 import { Flow } from "../server/flow.ts";
 import { type ActRequest, Ledger } from "../server/ledger.ts";
 import { Roles } from "../server/roles.ts";
+import type { Recall } from "../server/recall.ts";
 import { Store } from "../server/store.ts";
 
 export const crit = (id: string, evidence: Criterion["evidence"] = "file"): Criterion => ({ id, text: `Kriteria ${id}`, evidence, required: true });
@@ -30,6 +31,7 @@ interface Script {
   work?: (j: Job, ctx: RunContext) => Partial<Outcome> | Promise<Partial<Outcome>>;
   consult?: (i: ConsultInput) => string;
   status?: (id: string) => "ready" | "unavailable";
+  memory?: (store: Store) => Recall;
 }
 
 export function setup(script: Script = {}, store = new Store(":memory:"), roles = new Roles("/nggak-ada")) {
@@ -47,6 +49,7 @@ export function setup(script: Script = {}, store = new Store(":memory:"), roles 
     },
     consult: async (i) => (consults.push(i), script.consult?.(i) ?? `jawaban ${i.role.id}`),
     oldChats: async () => [],
+    transcript: async () => ({ title: "Lama", at: 0, lines: [], partial: false }),
     adopt: async (_id, role) => ({ session: "salinan", title: "Lama", lines: [{ lane: "lu", text: "warna atap?" }, { lane: role.id, text: "merah bata" }] }),
   };
   const agents: Agents = {
@@ -57,9 +60,10 @@ export function setup(script: Script = {}, store = new Store(":memory:"), roles 
       chat: async (i, ctx) => (chats.push(i), ctx.remember("sesi-chatgpt"), (await script.chat?.(i, ctx)) ?? answer("oke")),
     },
   };
+  const memory = script.memory?.(store);
   const ledger = new Ledger(store, { changed() {}, log: (taskId, lane, kind, text) => void store.addEvent({ taskId, lane, kind, text }) });
-  const flow = new Flow(store, agents, roles, ledger, { changed() {}, event() {} });
-  const chat = new Chat(store, agents, roles, flow, { changed() {}, event() {} });
+  const flow = new Flow(store, agents, roles, ledger, { changed() {}, event() {} }, memory);
+  const chat = new Chat(store, agents, roles, flow, { changed() {}, event() {} }, memory);
   const wait = async (ok: () => boolean, what: string) => {
     for (let i = 0; i < 400; i++) {
       if (ok()) return;

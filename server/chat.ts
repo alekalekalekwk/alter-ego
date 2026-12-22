@@ -1,8 +1,9 @@
 import { refsIn } from "../refs.ts";
-import { COORDINATOR, type Lane, type Role, STATE_LABEL, tally, type Task, type Thread, type TimelineEvent, type VisualProposal } from "../shared.ts";
+import { type ContextPack, COORDINATOR, type Lane, type Role, STATE_LABEL, tally, type Task, type Thread, type TimelineEvent, type ThreadNote, type VisualProposal } from "../shared.ts";
 import type { Agents, RunContext } from "./agents.ts";
 import { BadAction } from "./errors.ts";
 import type { Flow } from "./flow.ts";
+import type { Recall } from "./recall.ts";
 import { decisionList, locked } from "./memory.ts";
 import { readArtDirection } from "./art-direction.ts";
 import type { Roles } from "./roles.ts";
@@ -17,6 +18,8 @@ interface Memory {
 }
 
 const MAX_CONTEXT = 12_000;
+/** Tiap sekian pesan, ChatGPT diminta ngeringkas obrolannya. */
+const NOTE_EVERY = 14;
 /** Berapa kali ChatGPT boleh nanya peran lain sebelum ngejawab. */
 const MAX_CONSULT = 2;
 
@@ -33,6 +36,7 @@ export class Chat {
     private roles: Roles,
     private flow: Flow,
     private hooks: { changed: () => void; event: (e: TimelineEvent) => void; partial?: (p: { threadId: string; lane: Lane; text: string }) => void },
+    private recaller?: Recall,
   ) {}
 
   state() {
@@ -169,7 +173,8 @@ export class Chat {
       if (role.id === COORDINATOR) await this.coordinate(threadId, text, images, context, signal, again);
       else {
         const upTo = this.last(threadId);
-        const answer = await this.consult(threadId, role, `${context}\n\n---\n\nPesan owner:\n\n${text}`, images, signal);
+        const memory = await this.recall(threadId, role, text);
+        const answer = await this.consult(threadId, role, `${[context, memory?.text].filter(Boolean).join("\n\n")}\n\n---\n\nPesan owner:\n\n${text}`, images, signal);
         this.log(threadId, role.id, "message", answer);
         this.save(threadId, role.id, { ...this.memory(threadId, role.id), seen: upTo });
       }
@@ -185,7 +190,10 @@ export class Chat {
   }
 
   private async coordinate(threadId: string, text: string, images: string[], context: string, signal: AbortSignal, again: boolean) {
-    let ask = { text, images, context };
+    const pack = await this.recall(threadId, this.roles.coordinator(), text);
+    signal.throwIfAborted();
+    const wantNote = this.wantNote(threadId);
+    let ask = { text, images, context: [context, pack?.text, wantNote && "Obrolan ini udah panjang. Isi \"note\" dengan ringkasan terbaru dan pertanyaan yang belum terjawab."].filter(Boolean).join("\n\n") };
     for (let round = 0; ; round++) {
       const upTo = this.last(threadId);
       const memory = this.memory(threadId, COORDINATOR);
@@ -201,6 +209,13 @@ export class Chat {
         const { id } = this.log(threadId, COORDINATOR, "message", out.reply);
         if (turn) this.store.set(`turn:${id}`, turn);
       }
+      if (out.note?.summary) this.store.set(`note:${threadId}`, { ...out.note, upTo, at: Date.now() } satisfies ThreadNote);
+      if (pack && out.conflicts?.length) {
+        this.recaller?.report(out.conflicts.flatMap((c) => {
+          const [a, b] = [pack.items[c.a - 1], pack.items[c.b - 1]];
+          return a && b ? [{ about: c.about.slice(0, 120), a: { doc: a.doc, says: c.a_says.slice(0, 300) }, b: { doc: b.doc, says: c.b_says.slice(0, 300) }, by: "ChatGPT" }] : [];
+        }));
+      }
       const { consult } = out;
       if (consult && round < MAX_CONSULT) {
         const role = this.roles.get(consult.role);
@@ -210,7 +225,8 @@ export class Chat {
           this.setLane(role.id);
           this.log(threadId, COORDINATOR, "internal", `Ke ${role.name}: ${consult.question}`);
           const upTo = this.last(threadId);
-          answer = await this.consult(threadId, role, `${this.context(this.store.thread(threadId)!, role)}\n\n---\n\nChatGPT nanya buat ngebantu owner:\n\n${consult.question}`, [], signal);
+          const memory = await this.recall(threadId, role, consult.question);
+          answer = await this.consult(threadId, role, `${[this.context(this.store.thread(threadId)!, role), memory?.text].filter(Boolean).join("\n\n")}\n\n---\n\nChatGPT nanya buat ngebantu owner:\n\n${consult.question}`, [], signal);
           this.log(threadId, role.id, "internal", answer);
           this.save(threadId, role.id, { ...this.memory(threadId, role.id), seen: upTo });
           this.setLane(COORDINATOR);
@@ -237,6 +253,24 @@ export class Chat {
     return this.agents.workers[role.via!].consult({ role, prompt, images, session: this.memory(threadId, role.id).session }, this.ctx(threadId, role.id, signal));
   }
 
+  /** Catatan yang relevan, diambil app sendiri tiap ada pesan. Kalau gagal, obrolannya tetap jalan. */
+  private async recall(threadId: string, role: Role, query: string): Promise<ContextPack | null> {
+    if (!this.recaller) return null;
+    const thread = this.store.thread(threadId);
+    const before = this.store.events(threadId).filter((e) => e.kind === "message" && e.lane !== "app").slice(-5, -1).map((e) => e.text.slice(0, 600));
+    try {
+      return await this.recaller.recall({ role: role.id, threadId, query: query.slice(0, 4_000), hint: [thread?.topic, thread?.title, ...before].filter(Boolean).join("\n"), session: this.memory(threadId, role.id).session });
+    } catch (e) {
+      this.log(threadId, "app", "error", `Memory proyek nggak kebaca: ${e instanceof Error ? e.message : e}`);
+      return null;
+    }
+  }
+
+  private wantNote(threadId: string): boolean {
+    const note = this.store.get<ThreadNote>(`note:${threadId}`);
+    return this.store.events(threadId).filter((e) => e.kind === "message" && e.lane !== "app" && e.id > (note?.upTo ?? 0)).length >= NOTE_EVERY;
+  }
+
   private setLane(lane: Lane) {
     if (this.active) this.active.lane = lane;
     this.hooks.changed();
@@ -252,7 +286,10 @@ export class Chat {
       },
       signal,
       log: (kind, value) => void (signal.aborted || kind === "message" || this.log(threadId, lane, kind, value)),
-      remember: (session) => this.save(threadId, lane, { ...this.memory(threadId, lane), session, from: null }),
+      remember: (session) => {
+        this.save(threadId, lane, { ...this.memory(threadId, lane), session, from: null });
+        this.recaller?.bind(threadId, lane, session);
+      },
       usage() {},
       // Nggak ada yang bisa dimintain izin dari obrolan.
       act: async () => ({ ok: false, note: "Obrolan cuma bisa baca. Yang ngubah sesuatu harus lewat task." }),
@@ -268,7 +305,8 @@ export class Chat {
 
   /** Yang belum diketahui peran ini, plus keputusan dan task di topik yang sama aja. */
   private context(thread: Thread, role: Role): string {
-    const { seen } = this.memory(thread.id, role.id);
+    const { seen, session } = this.memory(thread.id, role.id);
+    const note = session ? null : this.store.get<ThreadNote>(`note:${thread.id}`);
     const missed = this.store
       .events(thread.id)
       .filter((e) => e.id > seen && e.lane !== role.id && e.lane !== "app" && (e.kind === "message" || e.kind === "internal"))
@@ -282,6 +320,7 @@ export class Chat {
       role.id === COORDINATOR && thread.autoTitle && `Obrolan ini belum punya judul atau topik yang tetap. Isi title, dan topic kalau udah jelas. Topik yang udah ada: ${topics.join(", ") || "belum ada"}.`,
       `Arah visual proyek:\n\n${readArtDirection()}`,
       `Keputusan yang dikunci owner:\n${decisionList(locked(this.store, thread.id))}`,
+      note && `Ringkasan obrolan ini:\n${note.summary}${note.open.length ? `\nBelum terjawab:\n${note.open.map((q) => `- ${q}`).join("\n")}` : ""}`,
       missed && `Obrolan yang belum kamu lihat:\n\n${missed}`,
       tasks && `Task di obrolan ini:\n${tasks}`,
     ].filter(Boolean).join("\n\n");

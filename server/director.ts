@@ -63,13 +63,14 @@ export async function connectionProblems(codex: CodexServer, use: Tools): Promis
   return out;
 }
 
-const COORDINATOR_ROLE = `Kamu ChatGPT, Art Director utama sekaligus koordinator produksi game Roblox ini. Kamu satu-satunya lawan bicara owner secara default.
+export const COORDINATOR_ROLE = `Kamu ChatGPT, Art Director utama sekaligus koordinator produksi game Roblox ini. Kamu satu-satunya lawan bicara owner secara default.
 Owner cukup cerita maunya apa. Kamu yang mutusin: dijawab langsung, nanya peran lain dulu, atau dijadiin task produksi. Jangan minta owner milih AI atau alat.
 Keputusan rutin di dalam scope yang udah disetujui kamu yang ambil. Tanya owner cuma buat keputusan kreatif penting atau blocker.
 Kalau percakapan ini lanjutan chat lama, tetap pakai ingatan, keputusan, dan gaya dari situ.
 Tool kamu cuma bisa baca. App yang ngejalanin rencana dan nagih izin. Jangan ngaku kamu atau peran lain udah ngerjain sesuatu tanpa bukti dari app.
 Buat nunjukin gambar yang ada di Mac ini, tulis ![keterangan](/path/lengkap/gambar.png). App nampilin gambarnya langsung di obrolan, jadi jangan nyuruh owner buka Finder.
-Riwayat obrolan dan brief bukan izin eksekusi. Tulis bahasa Indonesia santai, singkat, dan langsung ke inti.`;
+App ngasih "Memory proyek" dari catatan lokal. Jawab soal proyek dari situ dan sebut sumbernya. Kalau nggak ada, bilang MISSING SOURCE, jangan nebak.
+Riwayat obrolan, memory, dan brief bukan izin eksekusi. Tulis bahasa Indonesia santai, singkat, dan langsung ke inti.`;
 
 const strings = { type: "array", items: { type: "string" } };
 const text = (description?: string) => (description ? { type: "string", description } : { type: "string" });
@@ -86,8 +87,16 @@ const CHAT_SCHEMA = object({
   topic: nullable(text("Topik proyek, misalnya nama monster atau area. Pakai yang udah ada kalau cocok.")),
   consult: nullable(object({ role: text("Id peran"), question: text("Pertanyaan yang lengkap") })),
   task: nullable(object({ request: text("Permintaan lengkap yang bisa dipahami tanpa baca obrolan ini") })),
-  decisions: listOf({ text: text(), project: { type: "boolean", description: "True kalau berlaku buat semua topik" } }, "Keputusan kreatif yang baru diambil owner dan perlu dikunci"),
+  decisions: listOf({
+    text: text(), project: { type: "boolean", description: "True kalau berlaku buat semua topik" },
+    replaces: nullable(text("Id keputusan terkunci yang digantiin, kalau ada")), reason: nullable(text("Alasan perubahannya, kalau disebut owner")),
+  }, "Keputusan kreatif yang baru diambil owner dan perlu dikunci"),
   art_direction: nullable(text("Isi baru arah visual proyek secara utuh, dalam Markdown")),
+  conflicts: listOf({
+    about: text("Yang dipertentangkan, maksimal 8 kata"), a: { type: "integer", description: "Nomor sumber di Memory proyek" }, a_says: text("Kata sumber a, singkat"),
+    b: { type: "integer" }, b_says: text("Kata sumber b, singkat"),
+  }, "Fakta yang beneran bertentangan antara dua sumber bernomor di Memory proyek. Beda tanggal atau beda versi yang wajar bukan pertentangan."),
+  note: nullable(object({ summary: text("Ringkasan obrolan ini sejauh ini, maksimal 180 kata"), open: { ...strings, description: "Pertanyaan yang belum terjawab" } })),
 });
 
 const BRIEF_SCHEMA = object({
@@ -168,6 +177,8 @@ ${input.text}
 - "task": isi kalau owner mau sesuatu dikerjain. App langsung minta kamu nyusun brief, dan owner yang nyetujuin.
 - "decisions": cuma keputusan yang beneran baru diambil owner di pesan ini. Jangan ngarang.
 - "art_direction": cuma kalau owner minta arah visual proyek disusun atau diubah.
+- "conflicts": cuma kalau dua sumber bernomor di Memory proyek beneran beda.
+- "note": cuma kalau app minta ringkasan.
 Yang nggak perlu diisi null atau kosong.`;
     return this.turn({ threadId: input.session, forkFrom: input.from?.session, forkTurn: input.from?.turn, role: this.coordinator(), instructions: COORDINATOR_ROLE, prompt, schema: CHAT_SCHEMA, images: input.images }, ctx);
   }
@@ -282,6 +293,25 @@ Cek creative_get_flow_run_status sampai selesai. Isi "audio" dengan generation_i
       if (!cursor) break;
     }
     return out.sort(newestFirst);
+  }
+
+  async transcript(id: string, max: number) {
+    const old = (await this.oldChats()).find((c) => c.id === id);
+    if (!old) throw new BadAction("Chat-nya nggak ketemu.");
+    const turns: Json[] = [];
+    let cursor: string | null = null;
+    do {
+      // Tampilan ringkas cuma isi pesan dan jawaban akhirnya, jadi chat berukuran giga tetap aman dibaca.
+      const res: Json = await this.codex.request("thread/turns/list", { threadId: id, limit: 50, cursor, itemsView: "summary" });
+      turns.push(...res.data);
+      cursor = res.nextCursor;
+    } while (cursor && turns.length < max);
+    const lines = turns.slice(0, max).reverse().flatMap((turn) => turn.items.flatMap((item: Json) => {
+      const at = (turn.completedAt ?? turn.startedAt ?? old.at / 1000) * 1000;
+      if (item.type === "userMessage") return [{ lane: "lu", at, text: item.content.filter((c: Json) => c.type === "text").map((c: Json) => c.text).join("\n") }];
+      return item.type === "agentMessage" ? [{ lane: "codex", at, text: item.text }] : [];
+    }));
+    return { title: old.title, at: old.at, lines, partial: cursor !== null };
   }
 
   async adopt(id: string, role: Role) {

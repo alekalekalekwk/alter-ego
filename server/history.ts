@@ -5,7 +5,7 @@ export const SHOWN_TURNS = 15;
 const MAX_LINE = 4_000;
 
 /** Buang tag dan catatan sistem yang nyelip di pesan, sisain yang ditulis orangnya. */
-export function cleanText(raw: string): string {
+export function cleanText(raw: string, max = MAX_LINE): string {
   const text = raw
     .replace(/<(system-reminder|command-[a-z-]+|local-command-[a-z-]+|task-notification)\b[^>]*>[\s\S]*?<\/\1>/g, "")
     .replace(/<\/?pasted_content\b[^>]*>/g, "")
@@ -13,7 +13,7 @@ export function cleanText(raw: string): string {
     .replace(/^\s*# Files (?:mentioned|pasted) by the user:[\s\S]*?\n## My request[^\n]*\n/, "")
     .replace(/\n{3,}/g, "\n\n")
     .trim();
-  return text.length > MAX_LINE ? `${text.slice(0, MAX_LINE)}…` : text;
+  return text.length > max ? `${text.slice(0, max)}…` : text;
 }
 
 export function titleOf(name: string | null | undefined, preview: string | null | undefined): string {

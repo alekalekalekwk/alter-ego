@@ -17,7 +17,7 @@ export function locked(store: Store, threadId: string): Decision[] {
 }
 
 export function decisionList(items: Decision[]): string {
-  return list(items.map((d) => `${d.text} (${d.source}, ${new Date(d.at).toISOString().slice(0, 10)})`), "Belum ada keputusan yang dikunci.");
+  return list(items.map((d) => `[${d.id}] ${d.text} (${d.source}, ${new Date(d.at).toISOString().slice(0, 10)})`), "Belum ada keputusan yang dikunci.");
 }
 
 /** Brief plus perubahan dari owner, buat dibaca semua peran dengan isi yang sama. */
@@ -37,7 +37,7 @@ export function agreedBrief(task: Task): string {
 }
 
 /** Paket lengkap buat satu worker. Isinya persis yang dikirim, dan owner bisa ngelihatnya. */
-export function handoff(store: Store, task: Task, stage: Stage, role: Role): string {
+export function handoff(store: Store, task: Task, stage: Stage, role: Role, memory = ""): string {
   const now = new Map(task.stages.map((s) => [s.id, s.attempt]));
   const files = task.artifacts.filter((a) => a.kind !== "image" && now.get(a.stage) === a.attempt);
   const before = task.stages.filter((s) => s.report && s.id !== stage.id);
@@ -51,6 +51,7 @@ export function handoff(store: Store, task: Task, stage: Stage, role: Role): str
     ["Ringkasan obrolan yang relevan", task.brief!.context_summary],
     ["Arah visual proyek", readArtDirection()],
     ["File acuan", list(task.brief!.references)],
+    ...(memory ? [["Dari catatan proyek", memory.replace(/^#/gm, "##")] as [string, string]] : []),
     ["Hasil tahap sebelumnya", before.map((s) => `### ${s.title} (percobaan ${s.attempt})\n\n${s.report}`).join("\n\n")],
     ["File dari tahap sebelumnya", list(files.map((f) => `${f.name}, sha256 ${f.hash.slice(0, 12)}, tahap ${f.stage} percobaan ${f.attempt}`))],
     ["Yang masih gagal atau belum diuji", list(problems.map((c) => `[${c.criterion}] ${c.status === "fail" ? "Gagal" : "Belum diuji"}: ${c.note}`))],

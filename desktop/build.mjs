@@ -3,7 +3,7 @@
  * File besar dikloning (APFS), jadi hampir nggak makan tempat tambahan.
  */
 import { execFileSync } from "node:child_process";
-import { cpSync, existsSync, mkdirSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { cpSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { dirname, resolve } from "node:path";
 import { build } from "esbuild";
@@ -28,7 +28,7 @@ run("mv", `${OUT}/Contents/MacOS/Electron`, `${OUT}/Contents/MacOS/Duo Studio`);
 for (const key of ["CFBundleName", "CFBundleDisplayName", "CFBundleExecutable"]) plist(info, key, "Duo Studio");
 plist(info, "CFBundleIdentifier", ID);
 plist(info, "CFBundleIconFile", "duo.icns");
-for (const [where, name] of [["Documents", "Dokumen"], ["Desktop", "Desktop"], ["Downloads", "Unduhan"]]) plist(info, `NS${where}FolderUsageDescription`, `Buat nampilin gambar dari folder ${name} yang lu izinin di obrolan.`);
+for (const [where, name] of [["Documents", "Dokumen"], ["Desktop", "Desktop"], ["Downloads", "Unduhan"]]) plist(info, `NS${where}FolderUsageDescription`, `Buat baca catatan proyek dan nampilin gambar dari folder ${name} yang lu pilih.`);
 rmSync(`${res}/default_app.asar`, { force: true });
 rmSync(`${res}/electron.icns`, { force: true });
 
@@ -39,7 +39,7 @@ try {
 
 mkdirSync(`${res}/app`);
 for (const f of ["main.mjs", "preload.cjs"]) cpSync(`${ROOT}/desktop/${f}`, `${res}/app/${f}`);
-writeFileSync(`${res}/app/package.json`, JSON.stringify({ name: "duo-studio", productName: "Duo Studio", version: "0.3.0", main: "main.mjs" }));
+writeFileSync(`${res}/app/package.json`, JSON.stringify({ name: "duo-studio", productName: "Duo Studio", version: JSON.parse(readFileSync(`${ROOT}/package.json`, "utf8")).version, main: "main.mjs" }));
 
 await build({
   entryPoints: [`${ROOT}/server/index.ts`],

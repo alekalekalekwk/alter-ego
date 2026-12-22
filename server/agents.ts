@@ -48,6 +48,8 @@ export interface Worker {
   /** Cek konektor beneran, tanpa manggil model. */
   status(role: Role): Promise<Omit<RoleStatus, "at">>;
   oldChats(): Promise<OldChat[]>;
+  /** Isi chat lama dari yang paling baru, cuma buat dibaca. */
+  transcript(id: string, max: number): Promise<{ title: string; at: number; lines: (ChatLine & { at: number })[]; partial: boolean }>;
   adopt(id: string, role: Role): Promise<{ session: string; title: string; lines: ChatLine[] }>;
 }
 
@@ -66,8 +68,11 @@ export interface ChatAnswer {
   topic: string | null;
   consult: { role: string; question: string } | null;
   task: { request: string } | null;
-  decisions: { text: string; project: boolean }[];
+  decisions: { text: string; project: boolean; replaces?: string | null; reason?: string | null }[];
   art_direction: string | null;
+  /** Dua sumber memory yang isinya beda. `a` dan `b` nomor sumbernya. */
+  conflicts?: { about: string; a: number; a_says: string; b: number; b_says: string }[];
+  note?: { summary: string; open: string[] } | null;
 }
 
 export interface PlanInput {

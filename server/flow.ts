@@ -9,6 +9,7 @@ import { WORKSPACE } from "./config.ts";
 import { BadAction } from "./errors.ts";
 import { criteriaFor, downstream, settle } from "./evidence.ts";
 import type { Ledger } from "./ledger.ts";
+import type { Recall, RecallInput } from "./recall.ts";
 import { keep, keepMedia } from "./media.ts";
 import { agreedBrief, decisionList, handoff, handoffPath, locked, saveHandoff } from "./memory.ts";
 import { checkPlan, TOOL_NAMES } from "./plan.ts";
@@ -32,7 +33,8 @@ export class Flow {
     private agents: Agents,
     private roles: Roles,
     private ledger: Ledger,
-    private hooks: { changed: () => void; event: (e: TimelineEvent) => void; saved?: (t: Task) => void },
+    private hooks: { changed: () => void; event: (e: TimelineEvent) => void; saved?: (t: Task) => void; accepted?: (t: Task) => void },
+    private memory?: Recall,
   ) {}
 
   state() {
@@ -84,7 +86,8 @@ export class Flow {
     this.say(t, "lu", text);
     this.lock(t.threadId, { text, source: "Keputusan owner", project: false, taskId: id });
     const stages = t.stages.map((s) => ({ ...s, status: s.status === "pending" ? ("held" as const) : ("done" as const) }));
-    this.move(t, { state: kind === "full" ? "done" : "held", stages, decision: { kind, text, at: Date.now() }, error: null });
+    const done = this.move(t, { state: kind === "full" ? "done" : "held", stages, decision: { kind, text, at: Date.now() }, error: null });
+    this.hooks.accepted?.(done);
   }
 
   /** `who`: "auto" berarti ChatGPT yang nentuin siapa yang benerin. */
@@ -163,13 +166,40 @@ export class Flow {
     this.move(t, { ownerNotes: [...t.ownerNotes, said] });
   }
 
-  lock(threadId: string, d: Pick<Decision, "text" | "source" | "project"> & { taskId?: string; status?: Decision["status"] }): Decision {
+  lock(threadId: string | null, d: Pick<Decision, "text" | "source" | "project"> & { taskId?: string; status?: Decision["status"]; replaces?: string | null; reason?: string | null; topic?: string | null }): Decision {
     const now = Date.now();
     const status = d.status ?? "locked";
-    return this.store.saveDecision({
-      id: randomUUID().slice(0, 8), threadId, topic: this.store.thread(threadId)?.topic ?? null, taskId: d.taskId ?? null, text: d.text, source: d.source,
-      project: d.project, status, at: now, decidedAt: status === "locked" ? now : null,
+    const old = d.replaces ? this.store.decision(d.replaces) : undefined;
+    const made = this.store.saveDecision({
+      id: randomUUID().slice(0, 8), threadId, topic: d.topic ?? (threadId ? this.store.thread(threadId)?.topic : null) ?? null, taskId: d.taskId ?? null, text: d.text, source: d.source,
+      project: d.project, status, at: now, decidedAt: status === "locked" ? now : null, replaces: old?.id ?? null, reason: d.reason ?? null,
     });
+    if (status === "locked") this.replace(made);
+    return made;
+  }
+
+  /** Owner ngunci atau ngelepas keputusan. Yang digantiin baru lepas waktu penggantinya beneran dikunci. */
+  settle(id: string, status: "locked" | "released") {
+    const d = this.store.decision(id);
+    if (!d) throw new BadAction("Keputusannya nggak ketemu.");
+    const next = this.store.saveDecision({ ...d, status, decidedAt: Date.now(), ...(status === "locked" && { replacedBy: null }) });
+    if (status === "locked") this.replace(next);
+  }
+
+  private replace(d: Decision) {
+    const old = d.replaces ? this.store.decision(d.replaces) : undefined;
+    if (old?.status === "locked") this.store.saveDecision({ ...old, status: "released", replacedBy: d.id, decidedAt: Date.now() });
+  }
+
+  /** Memory yang relevan buat langkah ini. Kalau gagal diambil, kerjaan tetap jalan dan kegagalannya kecatat. */
+  private async recall(input: Omit<RecallInput, "threadId" | "taskId">, t: Task): Promise<string> {
+    if (!this.memory) return "";
+    try {
+      return (await this.memory.recall({ ...input, threadId: t.threadId, taskId: t.id }))?.text ?? "";
+    } catch (e) {
+      this.log(t.id, "app", "error", `Memory proyek nggak kebaca: ${e instanceof Error ? e.message : e}`);
+      return "";
+    }
   }
 
   shutdown() {
@@ -297,7 +327,10 @@ export class Flow {
     const request = t.note
       ? `Owner minta brief-nya diubah:\n\n${t.note}\n\nTulis ulang brief dan tahapnya secara lengkap.${accepted ? `\n\nTahap yang udah selesai, jangan dikerjain ulang kecuali diminta:\n${accepted}` : ""}`
       : t.request;
-    const context = `Peran yang tersedia:\n${this.roster(roles)}\n\nKeputusan yang dikunci owner:\n${decisionList(locked(this.store, t.threadId))}`;
+    const hint = [this.store.thread(t.threadId)?.topic, t.request].filter(Boolean).join(" ");
+    const memory = await this.recall({ role: COORDINATOR, query: `${request} ${t.brief?.title ?? ""}`.slice(0, 2_000), hint, session: t.coordinatorSession }, t);
+    signal.throwIfAborted();
+    const context = `Peran yang tersedia:\n${this.roster(roles)}\n\nKeputusan yang dikunci owner:\n${decisionList(locked(this.store, t.threadId))}${memory && `\n\n${memory}\n\nMasukin fakta yang dibutuhin worker ke context_summary dan references, lengkap dengan nama sumbernya.`}`;
     const chatSession = this.store.get<{ session: string | null }>(`chat:${t.threadId}:${COORDINATOR}`)?.session ?? null;
 
     let problems: string[] = [];
@@ -351,11 +384,17 @@ export class Flow {
       return false;
     }
     this.patchStage(t.id, plan.id, { status: "running", attempt: stage.attempt });
-    const prompt = handoff(this.store, this.store.task(t.id)!, stage, role);
+    const query = [t.title, t.request, t.brief!.goal, stage.title, stage.note].filter(Boolean).join("\n").slice(0, 2_000);
+    const memory = await this.recall({ role: role.id, query, hint: this.store.thread(t.threadId)?.topic ?? "", session: stage.session }, t);
+    signal.throwIfAborted();
+    const prompt = handoff(this.store, this.store.task(t.id)!, stage, role, memory);
     saveHandoff(t, stage, prompt);
     this.log(t.id, "app", "message", `Diserahin ke ${role.name}: ${stage.title}`);
 
-    const ctx = this.context(t, stage, role.id, signal, (session) => this.patchStage(t.id, stage.id, { session }));
+    const ctx = this.context(t, stage, role.id, signal, (session) => {
+      this.patchStage(t.id, stage.id, { session });
+      this.memory?.bind(t.threadId, role.id, session);
+    });
     const out = await this.agents.workers[role.via!].work({ task: this.store.task(t.id)!, stage, role, prompt, images: stage.session ? [] : t.images }, ctx);
     signal.throwIfAborted();
     this.attach(t.id, this.collect(out, stage, role));
@@ -387,7 +426,9 @@ export class Flow {
     const maker = this.roles.get(stage.role);
     const ctx = this.context(t, stage, COORDINATOR, signal, (coordinatorSession) => void this.store.save({ ...this.store.task(t.id)!, coordinatorSession }));
     const byOwner = t.note;
-    const raw = await this.agents.coordinator.review(t, stage, this.reviewPrompt(t, stage, byOwner), ctx);
+    const memory = await this.recall({ role: COORDINATOR, query: [t.title, t.request, stage.title, byOwner].filter(Boolean).join("\n").slice(0, 2_000), session: t.coordinatorSession }, t);
+    signal.throwIfAborted();
+    const raw = await this.agents.coordinator.review(t, stage, `${this.reviewPrompt(t, stage, byOwner)}${memory && `\n\n${memory}`}`, ctx);
     signal.throwIfAborted();
     const now = this.store.task(t.id)!;
     const review: Review = settle(

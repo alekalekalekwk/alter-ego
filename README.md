@@ -37,6 +37,30 @@ AI dan owner bisa nulis `![keterangan](alamat)` dengan path Mac, path relatif da
 - Gambar dari web baru dimuat setelah situsnya diizinin.
 - Yang udah tampil disalin ke `data/media`, jadi tetap ada walau file aslinya pindah.
 
+## Project Memory
+
+Tiap pesan, brief, serah terima, dan review otomatis dibekali potongan catatan yang cocok, lengkap dengan sumber dan tanggalnya. Panel **Konteks** nunjukin persis apa yang dikirim ke tiap peran.
+
+- **Sumber** diatur di `data/memory.json`: Vault Obsidian, folder produksi, kategori, topik, dan alias. Vault cuma dibaca. Di kode nggak ada jalur buat nulis ke sana.
+- **Index** ada di `data/memory.db` (SQLite FTS5) dan jalan lokal. Cuma file yang berubah yang dibaca ulang. Cadangan (`.bak`, `backup`) dan symlink dilewat, kunci dan password disensor. File ini boleh dihapus: catatan diindeks ulang, tapi hasil impor harus diulang.
+- **File iCloud** yang belum keunduh dicatat namanya dulu. Isinya baru dibuka kalau cocok sama pertanyaan, maksimal delapan file sekali jalan.
+- **"Vault connected"** cuma muncul kalau isi catatan terbaru berhasil dibaca dan ketemu lagi lewat pencarian.
+- **Keputusan** cuma yang dikunci owner. Yang kecatat di Vault ditampilin sebagai calon. Keputusan lama lepas waktu penggantinya dikunci.
+- **Impor riwayat** selalu lewat pilihan dan pratinjau. Potongan yang nggak nyebut topik proyek dilewat, dan chat aslinya cuma dibaca.
+- **Usulan catatan** muncul setelah hasil task diterima. Bentuknya pratinjau yang bisa disalin.
+
+Contoh `data/memory.json`:
+
+```json
+{
+  "sources": [{ "id": "vault", "kind": "vault", "label": "Vault", "path": "/path/ke/vault" }],
+  "folders": { "Monster": "monsters", "Map": "map" },
+  "topics": [{ "name": "Nama Monster", "category": "monsters", "aliases": ["NM01"] }],
+  "logs": ["Log", "Todo.md"],
+  "places": ["Nama Place"]
+}
+```
+
 ## Alur task
 
 1. ChatGPT nulis brief: tahap, peran, alat, batasan, dan kriteria beserta bukti yang dibutuhin. App nolak rencana yang nggak bisa dijalanin.
@@ -88,7 +112,7 @@ codex mcp login elevencreative
 - `workspace/tasks/<id>/`: catatan task dan paket serah terima.
 - `workspace/assets/<id>/`: model, video, dan audio tiap task.
 - `data/`: riwayat, izin, gambar, dan salinan tiap versi bukti.
-- `server/flow.ts` ngejalanin rencana, `ledger.ts` izin, `evidence.ts` aturan bukti, `memory.ts` konteks, `chat.ts` obrolan, `pictures.ts` gambar di pesan, `director.ts` dan `claude.ts` sambungan ke AI.
+- `server/flow.ts` ngejalanin rencana, `ledger.ts` izin, `evidence.ts` aturan bukti, `memory.ts` serah terima, `library.ts` index catatan, `recall.ts` pemilihan konteks, `chat.ts` obrolan, `pictures.ts` gambar di pesan, `director.ts` dan `claude.ts` sambungan ke AI.
 - `fixtures/`: AI palsu buat simulasi dan tes.
 - `desktop/`: jendela app Mac dan skrip buat ngerakitnya.
 

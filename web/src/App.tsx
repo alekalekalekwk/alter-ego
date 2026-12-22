@@ -3,6 +3,7 @@ import type { Thread as Topic } from "../../shared.ts";
 import { Composer, loadDrafts } from "./Composer.tsx";
 import { Icon } from "./icons.tsx";
 import { Lightbox, type Shot } from "./Lightbox.tsx";
+import { Memory } from "./Memory.tsx";
 import { ContextPanel, TaskPanel } from "./Panel.tsx";
 import { Search, type Source } from "./Search.tsx";
 import { type Edit, EditDialog, Topics, useThreadMenu } from "./Sidebar.tsx";
@@ -86,6 +87,7 @@ export function App() {
 
   if (!s || !ready) return <p className="boot">{online ? "Menyambungkan…" : "Duo Studio belum jalan. Tutup lalu buka lagi app-nya."}</p>;
   const thread = [...s.threads, ...s.trash].find((t) => t.id === selected);
+  const inMemory = selected === "memory";
   const waiting = needs(s);
   const task = panel?.kind === "task" ? s.tasks.find((t) => t.id === panel.id) : undefined;
   const docked = width >= 1180;
@@ -97,9 +99,10 @@ export function App() {
         {side && (
           <nav className="side" aria-label="Percakapan">
             <div className="brand"><i /><b>Duo Studio</b></div>
-            <button type="button" aria-current={!thread || undefined} onClick={() => open(null)}><Icon name="plus" />Obrolan baru<kbd>⌘N</kbd></button>
+            <button type="button" aria-current={(!thread && !inMemory) || undefined} onClick={() => open(null)}><Icon name="plus" />Obrolan baru<kbd>⌘N</kbd></button>
             <button type="button" onClick={() => setSearch("duo")}><Icon name="find" />Cari<kbd>⌘K</kbd></button>
             <button type="button" onClick={() => (waiting.length === 1 ? open(waiting[0]!.threadId) : setInbox(true))}><Icon name="inbox" />Butuh keputusan{waiting.length > 0 && <em>{waiting.length}</em>}</button>
+            <button type="button" aria-current={inMemory || undefined} onClick={() => { open("memory"); setPanel(null); }}><Icon name="box" />Project Memory{s.memory.conflicts.some((c) => c.status === "open") && <em>{s.memory.conflicts.filter((c) => c.status === "open").length}</em>}</button>
             <Topics selected={selected} edit={setEdit} />
             <div className="bottom">
               {alerts.canAsk && <button type="button" onClick={alerts.ask}><Icon name="bell" />Kabarin gua</button>}
@@ -112,12 +115,12 @@ export function App() {
         <main>
           <header className="bar">
             <button type="button" className="iconbtn" title="⇧⌘S" aria-label={side ? "Tutup sidebar" : "Buka sidebar"} onClick={() => setSide(!side)}><Icon name="panel" /></button>
-            <p><span>{thread?.topic ?? s.project}</span><b title={thread?.title}>{thread?.title ?? "Obrolan baru"}</b></p>
+            <p><span>{thread?.topic ?? s.project}</span><b title={thread?.title}>{inMemory ? "Project Memory" : (thread?.title ?? "Obrolan baru")}</b></p>
             {thread && !thread.deletedAt && <ThreadMenu thread={thread} edit={setEdit} />}
             <button type="button" className="ctx" aria-pressed={panel?.kind === "context"} onClick={() => setPanel(panel?.kind === "context" ? null : { kind: "context" })}>Konteks<Icon name="book" /></button>
           </header>
           {!online && <p className="offline" role="alert">Sambungan ke app putus. Yang kelihatan ini kondisi terakhir.</p>}
-          {thread ? <Thread key={thread.id} thread={thread} online={online} /> : (
+          {inMemory ? <Memory /> : thread ? <Thread key={thread.id} thread={thread} online={online} /> : (
             <div className="hero">
               <p>{s.project}</p>
               <h1>Mau garap apa hari ini?</h1>

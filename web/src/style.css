@@ -389,3 +389,58 @@ p:has(> .pic + .pic, > .pic + br + .pic) > br { display: none; }
   .decide { padding: 10px 16px; }
   .pictures img, .pictures video, .stage3d { height: 27vh; }
 }
+
+/* Project Memory */
+.memory { flex: 1; min-height: 0; overflow: auto; padding: 20px 28px 60px; }
+.memory .top { display: flex; align-items: flex-start; justify-content: space-between; gap: 16px; max-width: 1040px; margin: 0 auto; padding-bottom: 16px; border-bottom: 1px solid var(--line); }
+.vault p { display: flex; align-items: center; gap: 8px; }
+.vault .on .dot { background: var(--main); }
+.vault .off .dot { background: var(--wait); }
+.vault dl { display: flex; flex-wrap: wrap; gap: 4px 22px; margin: 6px 0 0; font-size: 13px; line-height: 18px; }
+.vault dl div { display: flex; gap: 6px; }
+.vault dt { color: var(--dim); }
+.vault dd { margin: 0; font-variant-numeric: tabular-nums; }
+.panel .vault dl { display: grid; gap: 2px; }
+.panel .vault dl div { justify-content: space-between; }
+.panel .vault + .row { margin-top: 10px; }
+.memory .cols { display: grid; grid-template-columns: 190px minmax(0, 1fr); gap: 32px; max-width: 1040px; margin: 20px auto 0; }
+.memory nav { position: sticky; top: 0; align-self: start; }
+.memory nav h2 { padding: 0 10px 6px; font-size: 13px; line-height: 18px; letter-spacing: 0; color: var(--dim); }
+.memory nav h2 ~ h2 { padding-top: 18px; }
+.memory nav ul, .memory .facts, .memory .picks { list-style: none; padding: 0; display: grid; }
+.memory nav ul { gap: 1px; }
+.memory nav button { width: 100%; justify-content: flex-start; border: 0; padding: 5px 10px; min-height: 32px; text-align: left; }
+.memory nav button[aria-current] { background: var(--hover); }
+.memory nav em { margin-left: auto; font-style: normal; color: var(--wait); }
+.memory .cols > section > * + * { margin-top: 12px; }
+.memory .cols > section h1 { font-size: 21px; line-height: 28px; overflow-wrap: anywhere; }
+.memory .cols > section h3 { margin-top: 22px; font-size: 15px; line-height: 22px; }
+.memory .box h3 { margin-top: 0 !important; }
+.memory .top > button { flex: none; white-space: nowrap; }
+.memory input:not([type="checkbox"]) { width: 100%; }
+.memory .hits { max-height: none; margin: 8px -12px 0; }
+.memory .facts > li { padding: 12px 0; border-top: 1px solid var(--line); }
+.memory .facts > li:first-child { border-top: 0; }
+.memory .facts li > * + * { margin-top: 6px; }
+.memory .facts p, .memory .part { overflow-wrap: anywhere; }
+.memory .facts small, .memory .picks small, .used small { display: block; color: var(--dim); font-size: 13px; line-height: 18px; }
+.states { display: flex; flex-wrap: wrap; gap: 4px 6px; font-size: 12px; line-height: 16px; }
+.states span { padding: 2px 8px; border-radius: 6px; background: var(--hover); color: var(--dim); }
+.memory .picks { gap: 2px; }
+.memory .row button[aria-pressed="true"] { background: var(--hover); }
+.memory .row > .check { flex: 1 1 260px; }
+.check { display: flex; align-items: flex-start; gap: 10px; padding: 6px 0; font-size: 14px; line-height: 20px; }
+.check input[type="checkbox"] { flex: none; width: 16px; min-height: 0; height: 16px; margin: 2px 0 0; padding: 0; accent-color: var(--main); }
+.check strong { font-weight: 500; }
+.used { display: grid; gap: 10px; padding: 0 !important; list-style: none; font-size: 13px; line-height: 18px; }
+.used li > span { overflow-wrap: anywhere; }
+.used button { min-height: 26px; padding: 1px 7px; font-size: 12px; }
+.used .row { margin-top: 4px; gap: 5px; }
+.panel h4 { margin-top: 12px; font-size: 13px; color: var(--dim); }
+@media (max-width: 820px) {
+  .memory { padding: 16px 16px 60px; }
+  .memory .cols { grid-template-columns: minmax(0, 1fr); gap: 16px; }
+  .memory nav { position: static; }
+  .memory nav ul { display: flex; overflow-x: auto; }
+  .memory nav button { width: auto; white-space: nowrap; }
+}

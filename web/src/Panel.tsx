@@ -2,6 +2,7 @@ import { useEffect, useMemo, useState } from "react";
 import { type Action as Item, type Artifact, type Task, type Thread } from "../../shared.ts";
 import { BriefMore, Tally } from "./Task.tsx";
 import { DecisionCard } from "./Thread.tsx";
+import { UsedMemory } from "./Memory.tsx";
 import { Rich } from "./Rich.tsx";
 import { Action, Mark, tint, useApp, when } from "./ui.tsx";
 import { load, post, useEvents } from "./useStudio.ts";
@@ -56,6 +57,8 @@ export function ContextPanel({ thread, onImport }: { thread: Thread | undefined;
       <h2>Konteks {thread ? `buat ${thread.topic ?? thread.title}` : "proyek"}</h2>
       <p>Ini yang dibawa ke setiap peran. Nggak ada yang dianggap izin.</p>
 
+      {thread && <UsedMemory threadId={thread.id} stamp={thread.updatedAt} />}
+
       {p && (
         <section className="box proposal">
           <h3>Usulan arah visual dari {p.from}</h3>
@@ -68,10 +71,8 @@ export function ContextPanel({ thread, onImport }: { thread: Thread | undefined;
         </section>
       )}
 
-      <Access />
-
       <section>
-        <h3>Keputusan</h3>
+        <h3>Keputusan aktif</h3>
         {here.length ? here.map((d) => <DecisionCard key={d.id} d={d} />) : <p className="empty">Belum ada. Kunci dari pesan di obrolan, atau nanti otomatis kecatat waktu lu nerima hasil.</p>}
       </section>
 
@@ -82,6 +83,8 @@ export function ContextPanel({ thread, onImport }: { thread: Thread | undefined;
           : <details><summary>Lihat isinya</summary><Rich text={s.visual.text} /></details>}
         <Versions />
       </section>
+
+      <Access />
 
       <section>
         <h3>Tim</h3>

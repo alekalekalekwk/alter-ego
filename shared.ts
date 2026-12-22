@@ -216,6 +216,10 @@ export interface Decision {
   status: "proposed" | "locked" | "released";
   at: number;
   decidedAt: number | null;
+  /** Keputusan lama yang digantiin, dan alasannya. */
+  replaces?: string | null;
+  replacedBy?: string | null;
+  reason?: string | null;
 }
 
 export type ActionKind = "studio" | "upload" | "credit" | "blender" | "play" | "save" | "cloud" | "file" | "other";
@@ -297,6 +301,7 @@ export interface Snapshot {
   /** Folder dan situs yang boleh jadi sumber gambar. */
   folders: string[];
   hosts: string[];
+  memory: MemoryStatus & { conflicts: Conflict[]; excluded: string[]; proposals: number };
 }
 
 /** Kondisi satu gambar yang disebut di pesan. */
@@ -338,4 +343,132 @@ export function bestReview(task: Pick<Task, "reviews">): Review | null {
   const score = (r: Review) => r.checks.reduce((n, c) => n + (c.status === "pass" ? 1 : c.status === "fail" ? -1 : 0), 0);
   const last = task.reviews.at(-1);
   return task.reviews.filter((r) => r.stage === last?.stage).reduce<Review | null>((a, r) => (!a || score(r) >= score(a) ? r : a), null);
+}
+
+/** Bagian di Project Memory. Catatan yang nggak cocok ke mana pun masuk "other". */
+export const CATEGORIES = [
+  { id: "overview", name: "Project Overview" },
+  { id: "art", name: "Art Direction" },
+  { id: "monsters", name: "Monsters" },
+  { id: "map", name: "Map & Environment" },
+  { id: "fishing", name: "Fishing" },
+  { id: "economy", name: "Economy" },
+  { id: "gameplay", name: "Gameplay & FTUE" },
+  { id: "audio", name: "Audio" },
+  { id: "other", name: "Lainnya" },
+] as const;
+
+export interface MemorySource {
+  id: string;
+  label: string;
+  kind: "vault" | "folder" | "chat" | "task" | "import";
+  path: string | null;
+  state: "connected" | "waiting" | "denied" | "missing";
+  note: string;
+  docs: number;
+  /** Folder aset yang isinya cuma dicatat namanya. */
+  packs: number;
+  /** Masih di iCloud, belum kebaca. */
+  cloud: number;
+  errors: number;
+}
+
+export interface MemoryStatus {
+  sources: MemorySource[];
+  busy: boolean;
+  indexedAt: number | null;
+  /** Bukti terakhir kalau isi Vault beneran bisa dicari. */
+  verified: { doc: number; title: string; at: number } | null;
+  error: string | null;
+}
+
+export interface MemoryDoc {
+  id: number;
+  kind: "vault" | "report" | "files" | "chat" | "task" | "import";
+  source: string;
+  title: string;
+  path: string;
+  date: number;
+  state: "ready" | "cloud" | "error";
+  excluded: boolean;
+}
+
+export interface Conflict {
+  id: string;
+  about: string;
+  a: { doc: number; says: string };
+  b: { doc: number; says: string };
+  by: string;
+  at: number;
+  status: "open" | "resolved";
+  choice: string | null;
+}
+
+/** Satu paket memory yang beneran dikirim ke satu peran. */
+export interface ContextPack {
+  id: string;
+  role: string;
+  threadId: string;
+  taskId: string | null;
+  at: number;
+  query: string;
+  topics: string[];
+  items: { doc: number; title: string; heading: string; date: number; why: string; kind: MemoryDoc["kind"] }[];
+  /** Cocok, tapi isinya belum kebaca. */
+  away: { doc: number; title: string }[];
+  chars: number;
+  text: string;
+}
+
+export interface MemoryFact {
+  id: number;
+  kind: "milestone" | "todo" | "decision";
+  text: string;
+  code: string | null;
+  date: number;
+  doc: number;
+  path: string;
+  heading: string;
+  data: { state?: string[]; paths?: string[]; rollback?: string; summary?: string; section?: string; topics?: string[] };
+}
+
+/** Usulan tambahan buat catatan di Vault. App nggak pernah nulisnya sendiri. */
+export interface NoteProposal {
+  id: string;
+  taskId: string;
+  title: string;
+  /** Path relatif di Vault. */
+  path: string;
+  /** Catatannya belum ada di Vault. */
+  isNew: boolean;
+  after: string[];
+  add: string[];
+  at: number;
+  status: "open" | "dismissed";
+}
+
+/** Ringkasan obrolan panjang, ditulis ChatGPT dan dipakai lagi di sesi baru. */
+export interface ThreadNote {
+  summary: string;
+  open: string[];
+  upTo: number;
+  at: number;
+}
+
+export interface ChatPreview {
+  via: "codex" | "claude";
+  id: string;
+  title: string;
+  at: number;
+  messages: number;
+  /** Potongan yang nyebut topik proyek ini. Cuma ini yang diimpor. */
+  relevant: number;
+  /** Yang isinya udah ada di memory. */
+  same: number;
+  skipped: number;
+  counts: Record<"milestone" | "decision" | "todo" | "file", number>;
+  samples: string[];
+  topics: string[];
+  /** Cuma sebagian pesan terbaru yang dibaca, karena chat-nya kepanjangan. */
+  partial: boolean;
 }

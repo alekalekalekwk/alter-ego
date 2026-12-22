@@ -6,7 +6,7 @@ import { Permit } from "./Permit.tsx";
 import { Shown } from "./Lightbox.tsx";
 import { Rich } from "./Rich.tsx";
 import { Decide, Revise, TaskBlock, TaskLine } from "./Task.tsx";
-import { Action, Copy, Person, useApp } from "./ui.tsx";
+import { Action, Copy, Person, useApp, when } from "./ui.tsx";
 import { post, useEvents, usePartial } from "./useStudio.ts";
 
 const BUSY = ["done", "cancelled"];
@@ -222,7 +222,7 @@ export function DecisionCard({ d }: { d: Decision }) {
       <h3>{d.status === "proposed" ? "Kunci keputusan ini?" : d.status === "locked" ? "Keputusan dikunci" : "Keputusan dilepas"}</h3>
       <p>{d.text}</p>
       <div className="row">
-        <small>{d.source}, {d.project ? "buat semua topik" : `buat ${d.topic ?? "obrolan ini"}`}</small>
+        <small>{d.source}, {when(d.decidedAt ?? d.at)}, {d.project ? "buat semua topik" : `buat ${d.topic ?? "obrolan ini"}`}{d.replaces && d.status === "proposed" && ". Bakal gantiin keputusan lama"}{d.replacedBy && ". Udah diganti"}{d.reason && `. Alasan: ${d.reason}`}</small>
         {d.status !== "released" && <Action run={set("released")}>{d.status === "proposed" ? "Abaikan" : "Lepas"}</Action>}
         {d.status !== "locked" && <Action run={set("locked")}>Kunci</Action>}
       </div>

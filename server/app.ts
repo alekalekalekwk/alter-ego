@@ -3,7 +3,7 @@ import { type IncomingMessage, type ServerResponse, createServer } from "node:ht
 import type { AddressInfo } from "node:net";
 import { extname, resolve, sep } from "node:path";
 import { z } from "zod";
-import type { RoleStatus, Snapshot, Thread, TimelineEvent, VisualProposal } from "../shared.ts";
+import { CATEGORIES, type MemoryDoc, type RoleStatus, type Snapshot, type Thread, type ThreadNote, type TimelineEvent, type VisualProposal } from "../shared.ts";
 import type { Agents } from "./agents.ts";
 import { ensureArtDirection, oldVersions, readArtDirection, readOldVersion, saveArtDirection } from "./art-direction.ts";
 import { Chat } from "./chat.ts";
@@ -11,13 +11,17 @@ import { DATA, PORT, WEB, WORKSPACE } from "./config.ts";
 import { BadAction } from "./errors.ts";
 import { Flow } from "./flow.ts";
 import { isImage, saveUpload } from "./images.ts";
+import { History } from "./import.ts";
 import { Ledger } from "./ledger.ts";
+import { type Hit as MemoryHit, Library } from "./library.ts";
 import { takeLock } from "./lock.ts";
 import { sendMedia } from "./media.ts";
 import { writeNotes } from "./memory.ts";
-import { Pictures, show } from "./pictures.ts";
+import { openSource, Pictures, show } from "./pictures.ts";
+import { keyOf, Recall } from "./recall.ts";
 import type { Roles } from "./roles.ts";
 import { Store } from "./store.ts";
+import { dismiss, propose, proposals } from "./writeback.ts";
 
 const Images = z.array(z.string().refine(isImage)).max(6).default([]);
 const Id = z.string().min(1).max(100);
@@ -40,7 +44,10 @@ const Body = {
   pause: z.object({ on: z.boolean() }),
   decide: z.object({ hash: Id, allow: z.boolean(), note: z.string().max(5_000).optional() }),
   reconcile: z.object({ happened: z.boolean() }),
-  decision: z.object({ threadId: Id, text: z.string().trim().min(1).max(2_000), project: z.boolean(), source: z.string().max(80) }),
+  decision: z.object({ threadId: Id.nullable(), text: z.string().trim().min(1).max(2_000), project: z.boolean(), source: z.string().max(200), topic: z.string().trim().max(40).nullable().optional(), replaces: Id.nullable().optional(), reason: z.string().max(500).nullable().optional() }),
+  doc: z.object({ doc: z.number().int(), on: z.boolean().default(true), threadId: Id.optional() }),
+  resolve: z.object({ id: Id, choice: z.string().trim().min(1).max(600) }),
+  chats: z.object({ chats: z.array(z.object({ via: z.enum(["codex", "claude"]), id: Id })).min(1).max(20) }),
   status: z.object({ status: z.enum(["locked", "released"]) }),
   proposal: z.object({ text: z.string().trim().min(1).max(60_000), from: z.string().max(80), reason: z.string().max(300) }),
   accepted: z.object({ accept: z.boolean(), at: z.number() }),
@@ -107,6 +114,9 @@ export function start({ roles, build, simulation = false, onStop }: { roles: Rol
   ensureArtDirection();
   const agents = build();
   const clients = new Set<ServerResponse>();
+  const library = new Library(store, () => changed());
+  const recall = new Recall(store, library);
+  const history = new History(agents.workers, library);
   const push = (type: string, data: unknown) => {
     for (const c of clients) c.write(`event: ${type}\ndata: ${JSON.stringify(data)}\n\n`);
   };
@@ -131,6 +141,7 @@ export function start({ roles, build, simulation = false, onStop }: { roles: Rol
     visual: { text: readArtDirection(), proposal: store.get<VisualProposal | null>("visual:proposal") ?? null },
     ...flow.state(),
     chat: chat.state(),
+    memory: { ...library.status(), conflicts: recall.conflicts(), excluded: recall.excluded(), proposals: proposals(store).filter((p) => p.status === "open").length },
   });
 
   // Banyak perubahan bisa datang barengan. Cukup kirim kondisi terakhirnya.
@@ -149,8 +160,8 @@ export function start({ roles, build, simulation = false, onStop }: { roles: Rol
     if (e.kind === "message") pictures.capture(e.id, e.text);
   };
   const ledger = new Ledger(store, { changed, log: (taskId, lane, kind, text) => event(store.addEvent({ taskId, lane, kind, text })) });
-  const flow = new Flow(store, agents, roles, ledger, { changed, event, saved: writeNotes });
-  const chat = new Chat(store, agents, roles, flow, { changed, event, partial: (p) => push("partial", p) });
+  const flow = new Flow(store, agents, roles, ledger, { changed, event, saved: writeNotes, accepted: (t) => propose(store, library, t) }, recall);
+  const chat = new Chat(store, agents, roles, flow, { changed, event, partial: (p) => push("partial", p) }, recall);
   flow.recover(ledger.recover());
   chat.recover();
 
@@ -164,6 +175,74 @@ export function start({ roles, build, simulation = false, onStop }: { roles: Rol
     if (e?.taskId !== threadId) throw new BadAction("Pesannya nggak ketemu.");
     return e;
   };
+  const docOf = (id: number) => {
+    const d = library.doc(id);
+    if (!d) throw new BadAction("Dokumennya udah nggak ada di index.");
+    return d;
+  };
+  const brief = (d: Pick<MemoryHit, "id" | "kind" | "source" | "title" | "path" | "state">, date: number): MemoryDoc => ({
+    id: d.id, kind: d.kind, source: d.source, title: d.title, path: d.path, date, state: d.state, excluded: recall.excluded().includes(keyOf(d)),
+  });
+
+  function memory(what: string | undefined, query: URLSearchParams): unknown {
+    const id = Number(query.get("id"));
+    if (what === "section") {
+      const name = query.get("name") ?? "";
+      if (name === "decisions" || name === "history" || name === "issues") return { docs: [], facts: library.facts({ decisions: "decision", history: "milestone", issues: "todo" }[name], null) };
+      if (!CATEGORIES.some((c) => c.id === name)) return;
+      return { docs: library.docs(name).map((r) => brief(r.doc, r.date)), facts: library.facts("milestone", name, 6) };
+    }
+    if (what === "doc") {
+      const d = docOf(id);
+      return { doc: brief(d, d.mtime), parts: library.chunksOf(id), related: library.related(id), canOpen: library.file(id) !== null };
+    }
+    if (what === "search") {
+      const words = (query.get("q") ?? "").match(/[\p{L}\d.]+/gu)?.slice(0, 8) ?? [];
+      const seen = new Set<number>();
+      return library.match(words.map((w) => `"${w}"*`).join(" AND "), 120).filter((h) => !seen.has(h.id) && seen.add(h.id)).slice(0, 40).map((h) => ({ ...brief(h, h.date), heading: h.heading, snippet: h.text.slice(0, 220) }));
+    }
+    if (what === "context") {
+      const thread = query.get("thread") ?? "";
+      const pins = recall.pinned(thread).flatMap((k) => library.byKey(k) ?? []).map((d) => brief(d, d.mtime));
+      return { packs: recall.packs(thread), pins, note: store.get<ThreadNote>(`note:${thread}`) ?? null };
+    }
+    if (what === "proposals") return proposals(store).filter((p) => p.status === "open").reverse();
+    if (what === "history") return history.list(Number(query.get("from")) || 0, Number(query.get("to")) || Date.now());
+  }
+
+  async function changeMemory(what: string | undefined, data: unknown): Promise<unknown> {
+    const ok = { ok: true };
+    if (what === "refresh") return void library.refresh(), ok;
+    if (what === "resolve") {
+      const { id, choice } = Body.resolve.parse(data);
+      return recall.resolve(id, choice), changed(), ok;
+    }
+    if (what === "dismiss") return dismiss(store, Body.resolve.shape.id.parse((data as { id?: unknown }).id)), changed(), ok;
+    if (what === "preview") return Promise.all(Body.chats.parse(data).chats.map(async (c) => {
+      try {
+        return await history.preview(c.via, c.id);
+      } catch (e) {
+        return { ...c, error: e instanceof Error ? e.message : String(e) };
+      }
+    }));
+    if (what === "import") return Body.chats.parse(data).chats.map((c) => ({ ...c, ...(history.add(c.via, c.id) ?? { added: 0, same: 0 }) }));
+    if (!["open", "pin", "exclude", "fetch", "unimport"].includes(what ?? "")) return;
+    const { doc, on, threadId } = Body.doc.parse(data);
+    const d = docOf(doc);
+    if (what === "exclude") return recall.setExcluded(keyOf(d), on), changed(), ok;
+    if (what === "pin" && threadId) return recall.setPinned(threadId, keyOf(d), on), changed(), ok;
+    if (what === "fetch") {
+      if (!(await library.fetch([doc], 30_000)).length) throw new BadAction("Belum keunduh dari iCloud. Coba lagi sebentar.");
+      return ok;
+    }
+    if (what === "unimport") return library.dropImport(doc), changed(), ok;
+    if (what === "open") {
+      const at = library.file(doc);
+      if (!at || !existsSync(at.path)) throw new BadAction("File aslinya nggak ketemu.");
+      return openSource(at.path, at.vault), ok;
+    }
+  }
+
   const checkRoles = () =>
     Promise.all(roles.all().map(async (r) => {
       if (!r.via) return;
@@ -183,12 +262,14 @@ export function start({ roles, build, simulation = false, onStop }: { roles: Rol
     if (kind === "visual" && id === "version") return { text: readOldVersion(query.get("name") ?? "") };
     if (kind === "picture") return pictures.state(Number(id), query.get("src") ?? "");
     if (kind === "drafts") return store.get("drafts") ?? {};
+    if (kind === "memory") return memory(id, query);
     if (kind === "search") return search(store, query.get("q") ?? "");
   }
 
   async function post(parts: string[], data: unknown): Promise<unknown> {
     const [kind, id, action] = parts;
     const ok = { ok: true };
+    if (kind === "memory") return changeMemory(id, data);
     if (kind === "chat" && id === "send") {
       const { threadId, to, text, images } = Body.send.parse(data);
       return { threadId: chat.send(threadId, to, text, images).threadId };
@@ -240,9 +321,7 @@ export function start({ roles, build, simulation = false, onStop }: { roles: Rol
       return flow.lock(threadId, d), changed(), ok;
     }
     if (kind === "decisions" && id) {
-      const d = store.decision(id);
-      if (!d) throw new BadAction("Keputusannya nggak ketemu.");
-      store.saveDecision({ ...d, status: Body.status.parse(data).status, decidedAt: Date.now() });
+      flow.settle(id, Body.status.parse(data).status);
       return changed(), ok;
     }
     if (kind === "visual" && id === "propose") {
@@ -328,6 +407,7 @@ export function start({ roles, build, simulation = false, onStop }: { roles: Rol
   server.listen(PORT, "127.0.0.1", () => {
     const { port } = server.address() as AddressInfo;
     hosts.add(`localhost:${port}`).add(`127.0.0.1:${port}`);
+    library.start();
     console.log(`Duo Studio jalan di http://localhost:${port}${simulation ? " (simulasi)" : ""}`);
     process.send?.({ port });
   });

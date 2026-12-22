@@ -243,6 +243,7 @@ const worker: Worker = {
   status: async (r: Role) => (world().off?.includes(r.id) ? { state: "unavailable", note: "Login-nya udah nggak berlaku (simulasi)." } : { state: "ready", note: "" }),
   work: build,
   consult: async ({ role }, ctx) => (await wait(900, ctx.signal), role.id === "horror" ? "Uji dua momen. Kapan pemain curiga sama cara jalannya? Kapan dia tahu harus menjauh? Rekam dari jarak 12 stud sampai dia berbalik." : `Bisa. Ini jawaban contoh dari ${role.name}.`),
+  transcript: async () => ({ title: "Chat lama", at: 0, lines: [], partial: false }),
   oldChats: async () => [{ id: "contoh", title: "Chat lama contoh", folder: "/simulasi", at: Date.now() }],
   adopt: async (_id, role) => ({ session: "sim", title: "Chat lama contoh", lines: [{ lane: "lu", text: "Warna atapnya apa?" }, { lane: role.id, text: "Merah bata." }] }),
 };

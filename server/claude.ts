@@ -137,6 +137,19 @@ export class ClaudeAgent implements Worker {
       .sort(newestFirst);
   }
 
+  async transcript(id: string, max: number) {
+    const old = (await this.oldChats()).find((c) => c.id === id);
+    if (!old) throw new BadAction("Chat-nya nggak ketemu.");
+    const lines: (ChatLine & { at: number })[] = [];
+    for (const m of await getSessionMessages(id, { dir: old.folder })) {
+      if (m.parent_tool_use_id) continue;
+      const text = textOf((m.message as { content?: unknown }).content).trim();
+      const at = Date.parse((m as { timestamp?: string }).timestamp ?? "") || old.at;
+      if (text) lines.push({ lane: m.type === "user" ? "lu" : "claude", text, at });
+    }
+    return { title: old.title, at: old.at, lines: lines.slice(-max * 2), partial: lines.length > max * 2 };
+  }
+
   async adopt(id: string, role: Role) {
     const old = (await this.oldChats()).find((c) => c.id === id);
     if (!old) throw new BadAction("Chat-nya nggak ketemu.");

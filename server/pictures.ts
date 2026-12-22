@@ -227,4 +227,10 @@ function secure(to: string): URL | null {
   }
 }
 
+/** Catatan Vault dibuka di Obsidian kalau ada. Sisanya ditunjukin di Finder, jadi nggak ada file yang kejalanin. */
+export function openSource(path: string, vault: boolean) {
+  if (!vault) return void show(path);
+  execFile("/usr/bin/open", [`obsidian://open?path=${encodeURIComponent(path)}`], (e) => e && show(path));
+}
+
 export const show = (path: string) => execFile("/usr/bin/open", ["-R", path], () => {});
