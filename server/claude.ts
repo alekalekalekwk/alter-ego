@@ -1,0 +1,118 @@
+import { type CanUseTool, type Options, query } from "@anthropic-ai/claude-agent-sdk";
+import type { Task } from "../shared.ts";
+import { type Ask, agreedBrief, type Builder, type RunContext } from "./agents.ts";
+import { STUDIO, STUDIO_COMMAND, STUDIO_READ_TOOLS, WORKSPACE, agentEnv } from "./config.ts";
+import { saveImage } from "./images.ts";
+
+const ROLE = `Kamu programmer game Roblox di tim kecil. Lead art director-nya ChatGPT: dia yang nulis brief dan review hasil kamu.
+Model 3D dan audio juga dibikin ChatGPT, kamu yang masukin ke game. Jangan bikin gantinya sendiri.
+Kerjain persis sesuai brief, jangan nambah fitur. Tulis file di folder project ini saja.
+Kamu nggak punya terminal. Kalau ada yang nggak bisa kamu tes, bilang terus terang di laporan.
+Kalau pemilik game nolak izin sebuah tool, jangan cari jalan lain buat efek yang sama.
+Tutup dengan laporan singkat bahasa Indonesia: apa yang dibuat, di file atau instance mana, dan apa yang belum dites.`;
+
+const STUDIO_NOTE = `Kamu nyambung ke Roblox Studio. Mulai dengan list_roblox_studios, list_roblox_skills, dan get_best_practices.
+Kalau place yang kebuka nggak jelas cocok sama brief, berhenti dan tulis itu di laporan, jangan ngubah apa pun.
+Buat masukin model atau audio dari file, ikutin skill rbx-import-asset. Upload bikin aset permanen, jadi upload tiap file sekali aja.`;
+
+/** Upload ke Roblox bikin aset permanen, jadi izinnya selalu satu-satu. */
+const PERMANENT = new Set(["open_cloud_invoke", "upload_image", "store_image"].map((t) => `mcp__${STUDIO}__${t}`));
+
+export function claudeOptions(useStudio: boolean): Options {
+  return {
+    cwd: WORKSPACE,
+    env: agentEnv(),
+    model: process.env.CLAUDE_MODEL,
+    // File di workspace ditulis AI, jadi nggak boleh bisa ngubah config atau hook.
+    settingSources: [],
+    strictMcpConfig: true,
+    tools: ["Read", "Write", "Edit", "Glob", "Grep"],
+    allowedTools: useStudio ? STUDIO_READ_TOOLS.map((t) => `mcp__${STUDIO}__${t}`) : [],
+    mcpServers: useStudio ? { [STUDIO]: { type: "stdio", command: STUDIO_COMMAND, args: [] } } : {},
+    systemPrompt: {
+      type: "preset",
+      preset: "claude_code",
+      append: useStudio ? `${ROLE}\n${STUDIO_NOTE}` : ROLE,
+    },
+    permissionMode: "acceptEdits",
+  };
+}
+
+export class ClaudeBuilder implements Builder {
+  constructor(private ask: Ask) {}
+
+  async build(task: Task, ctx: RunContext): Promise<string> {
+    const abortController = new AbortController();
+    const abort = () => abortController.abort();
+    ctx.signal.addEventListener("abort", abort);
+
+    const canUseTool: CanUseTool = async (tool, input, { signal }) =>
+      (await this.ask(task, "claude", { tool, input, onceOnly: PERMANENT.has(tool) }, signal))
+        ? { behavior: "allow", updatedInput: input }
+        : { behavior: "deny", message: "Pemilik game nolak aksi ini." };
+
+    const brief = `Brief yang udah disetujui pemilik game:\n\n${agreedBrief(task)}`;
+    const assets = task.craft
+      ? `\n\nAset dari ChatGPT, path relatif dari ${WORKSPACE}:\n\n${task.craft.files.map((f) => `- ${f}`).join("\n")}\n\nCatatan aset:\n\n${task.craft.report}`
+      : "";
+    const job = task.note
+      ? `Hasil terakhir perlu direvisi:\n\n${task.note}`
+      : task.report
+        ? "ChatGPT baru ngubah asetnya. Pakai versi barunya, dan sesuaikan bagian kamu kalau perlu."
+        : "Kerjain sekarang.";
+    const prompt = `${brief}${assets}\n\n${job}`;
+
+    try {
+      let report = "";
+      for await (const msg of query({
+        prompt,
+        options: {
+          ...claudeOptions(task.useStudio),
+          abortController,
+          canUseTool,
+          resume: task.builderSession ?? undefined,
+        },
+      })) {
+        if (msg.type === "system" && msg.subtype === "init") {
+          ctx.remember(msg.session_id);
+          const studio = msg.mcp_servers.find((s) => s.name === STUDIO);
+          if (task.useStudio && studio?.status === "failed") throw new Error("Claude nggak bisa nyambung ke Roblox Studio.");
+        }
+        if (msg.type === "assistant" && !msg.parent_tool_use_id) {
+          for (const block of msg.message.content) {
+            if (block.type === "text" && block.text.trim()) ctx.log("message", block.text);
+            if (block.type === "tool_use") ctx.log("tool", describeTool(block.name, block.input as Record<string, unknown>));
+          }
+        }
+        if (msg.type === "user" && Array.isArray(msg.message.content)) {
+          for (const block of msg.message.content) {
+            if (block.type !== "tool_result" || !Array.isArray(block.content)) continue;
+            for (const c of block.content) {
+              if (c.type !== "image" || c.source.type !== "base64") continue;
+              const name = saveImage(c.source.data, c.source.media_type);
+              if (name) ctx.log("image", name);
+            }
+          }
+        }
+        if (msg.type === "result") {
+          if (msg.subtype !== "success") throw new Error(msg.errors.join("\n") || `Claude berhenti: ${msg.subtype}`);
+          if (msg.is_error) throw new Error(msg.result);
+          report = msg.result;
+        }
+      }
+      ctx.signal.throwIfAborted();
+      if (!report) throw new Error("Claude selesai tanpa laporan.");
+      return report;
+    } finally {
+      ctx.signal.removeEventListener("abort", abort);
+    }
+  }
+}
+
+export function describeTool(name: string, input: Record<string, unknown>): string {
+  const short = name.replace(/^mcp__.+?__/, "");
+  const target = input.file_path ?? input.pattern;
+  if (typeof target === "string") return `${short} ${target.replace(`${WORKSPACE}/`, "")}`;
+  const json = JSON.stringify(input);
+  return json === "{}" ? short : `${short} ${json.slice(0, 200)}`;
+}
