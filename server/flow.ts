@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { type Approval, type Asker, MAX_AUTO_REVISIONS, RUNNING, type Snapshot, type State, type Task, type TimelineEvent } from "../shared.ts";
-import type { Ask, Builder, Director, RunContext } from "./agents.ts";
+import type { Answer, Ask, Builder, Director, RunContext } from "./agents.ts";
 import { BadAction } from "./errors.ts";
 import type { Store } from "./store.ts";
 
@@ -18,7 +18,7 @@ function describeInput(input: Record<string, unknown>): string {
 }
 
 interface PendingApproval extends Approval {
-  settle: (ok: boolean) => void;
+  settle: (answer: Answer) => void;
 }
 
 /**
@@ -110,17 +110,17 @@ export class Flow {
   }
 
   ask: Ask = (task, lane, { tool, input, note, onceOnly = false }, signal) => {
-    if (!onceOnly && this.allowed.get(task.id)?.has(`${lane}:${tool}`)) return Promise.resolve(true);
-    if (signal.aborted) return Promise.resolve(false);
+    if (!onceOnly && this.allowed.get(task.id)?.has(`${lane}:${tool}`)) return Promise.resolve({ ok: true });
+    if (signal.aborted) return Promise.resolve({ ok: false });
     return new Promise((resolve) => {
       const id = randomUUID();
-      const settle = (ok: boolean) => {
+      const settle = (answer: Answer) => {
         if (!this.approvals.delete(id)) return;
         signal.removeEventListener("abort", cancel);
         this.hooks.changed();
-        resolve(ok);
+        resolve(answer);
       };
-      const cancel = () => settle(false);
+      const cancel = () => settle({ ok: false });
       signal.addEventListener("abort", cancel);
       const detail = [note, describeInput(input)].filter(Boolean).join("\n\n");
       this.approvals.set(id, { id, taskId: task.id, lane, tool, detail, onceOnly, settle });
@@ -128,7 +128,7 @@ export class Flow {
     });
   };
 
-  answer(approvalId: string, decision: "once" | "task" | "deny") {
+  answer(approvalId: string, decision: "once" | "task" | "deny", rawNote = "") {
     const a = this.approvals.get(approvalId);
     if (!a) throw new BadAction("Permintaan izin ini udah nggak berlaku.");
     if (decision === "task") {
@@ -138,7 +138,14 @@ export class Flow {
     }
     const label = { once: "Diizinin sekali", task: "Diizinin selama task ini", deny: "Ditolak" }[decision];
     this.log(a.taskId, "lu", "tool", `${label}: ${a.tool.replace(/^mcp__.+?__/, "")}`);
-    a.settle(decision !== "deny");
+    const note = decision === "deny" ? rawNote.trim() : "";
+    if (note) {
+      this.log(a.taskId, "lu", "message", note);
+      // Ikut dicatat sebagai perubahan dari user, supaya review berikutnya tahu.
+      const t = this.store.task(a.taskId)!;
+      this.move(t, { ownerNotes: [...(t.ownerNotes ?? []), note] });
+    }
+    a.settle(decision === "deny" ? { ok: false, note } : { ok: true });
   }
 
   shutdown() {

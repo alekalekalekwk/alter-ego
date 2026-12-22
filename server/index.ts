@@ -49,7 +49,7 @@ const Images = z.array(z.string().refine(isImage)).max(6).default([]);
 const Send = z.object({ to: z.enum(["chatgpt", "claude"]), text: z.string().max(20_000), images: Images });
 const Create = z.object({ request: z.string().max(20_000), useStudio: z.boolean(), useBlender: z.boolean(), useAudio: z.boolean(), images: Images });
 const Revise = z.object({ note: z.string().max(20_000), who: z.enum(["chatgpt", "claude"]).optional() });
-const Answer = z.object({ decision: z.enum(["once", "task", "deny"]) });
+const Answer = z.object({ decision: z.enum(["once", "task", "deny"]), note: z.string().max(5_000).optional() });
 
 async function body(req: IncomingMessage): Promise<unknown> {
   // Wajib JSON: form dari situs lain nggak bisa ngirim tipe ini tanpa CORS.
@@ -145,7 +145,10 @@ const server = createServer(async (req, res) => {
         } else return json(res, 404, { error: "Nggak ketemu." });
         return json(res, 200, { ok: true });
       }
-      if (kind === "approvals" && id) flow.answer(id, Answer.parse(data).decision);
+      if (kind === "approvals" && id) {
+        const { decision, note } = Answer.parse(data);
+        flow.answer(id, decision, note);
+      }
       else if (kind === "tasks" && id && action === "approve") flow.approve(id);
       else if (kind === "tasks" && id && action === "revise") {
         const { note, who } = Revise.parse(data);

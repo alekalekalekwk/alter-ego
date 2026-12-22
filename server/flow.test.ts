@@ -110,19 +110,19 @@ test("izin: sekali, selama task, dan batal kalau dihentiin", async () => {
 
   const a = flow.ask(t, "claude", { tool: "execute_luau", input: {} }, signal);
   reply("deny");
-  assert.equal(await a, false);
+  assert.equal((await a).ok, false);
   const b = flow.ask(t, "claude", { tool: "execute_luau", input: {} }, signal);
   reply("once");
-  assert.equal(await b, true);
+  assert.equal((await b).ok, true);
   const c = flow.ask(t, "claude", { tool: "execute_luau", input: {} }, signal);
   reply("task");
-  assert.equal(await c, true);
-  assert.equal(await flow.ask(t, "claude", { tool: "execute_luau", input: {} }, signal), true);
+  assert.equal((await c).ok, true);
+  assert.equal((await flow.ask(t, "claude", { tool: "execute_luau", input: {} }, signal)).ok, true);
 
   const abort = new AbortController();
   const d = flow.ask(t, "claude", { tool: "multi_edit", input: {} }, abort.signal);
   abort.abort();
-  assert.equal(await d, false);
+  assert.equal((await d).ok, false);
   assert.equal(flow.snapshot().approvals.length, 0);
 });
 
@@ -223,7 +223,7 @@ test("yang kena biaya nggak bisa diizinin sekaligus, dan izin Claude nggak berla
   const paid = flow.ask(t, "chatgpt", { tool: "gen", input: {}, onceOnly: true }, signal);
   assert.throws(() => flow.answer(first(), "task"), /satu-satu/);
   flow.answer(first(), "once");
-  assert.equal(await paid, true);
+  assert.equal((await paid).ok, true);
 
   const claude = flow.ask(t, "claude", { tool: "x", input: {} }, signal);
   flow.answer(first(), "task");
@@ -231,5 +231,16 @@ test("yang kena biaya nggak bisa diizinin sekaligus, dan izin Claude nggak berla
   const other = flow.ask(t, "chatgpt", { tool: "x", input: {} }, signal);
   assert.equal(flow.snapshot().approvals.length, 1);
   flow.answer(first(), "deny");
-  assert.equal(await other, false);
+  assert.equal((await other).ok, false);
+});
+
+test("arahan waktu nolak sampai ke AI dan kecatat", async () => {
+  const { flow, store, until } = setup([]);
+  const { id } = flow.create("x", NONE);
+  await until(id, "brief_ready");
+  const asked = flow.ask(store.task(id)!, "claude", { tool: "x", input: {} }, new AbortController().signal);
+  flow.answer(flow.snapshot().approvals[0]!.id, "deny", "  pakai tool baca  ");
+  assert.deepEqual(await asked, { ok: false, note: "pakai tool baca" });
+  assert.equal(store.events(id).at(-1)!.text, "pakai tool baca");
+  assert.match(agreedBrief(store.task(id)!), /pakai tool baca/);
 });

@@ -11,6 +11,12 @@ Kamu nggak punya terminal. Kalau ada yang nggak bisa kamu tes, bilang terus tera
 Kalau pemilik game nolak izin sebuah tool, jangan cari jalan lain buat efek yang sama.
 Tutup dengan laporan singkat bahasa Indonesia: apa yang dibuat, di file atau instance mana, dan apa yang belum dites.`;
 
+/** Ikut dikirim di tiap tugas, karena di sesi yang dilanjutin aturan ini gampang kelupaan. */
+const STUDIO_RULES = `Aturan Studio:
+Setiap execute_luau minta izin pemilik game. Buat ngecek doang, pakai tool baca: search_game_tree, inspect_instance, script_read, script_grep, screen_capture. execute_luau cuma buat ngubah.
+Satu perubahan yang utuh dikerjain dalam satu execute_luau, dibungkus ChangeHistoryService:TryBeginRecording dan FinishRecording dengan nama yang jelas, supaya bisa di-undo sekali tekan.
+Buat ngedit script yang udah ada, pakai multi_edit.`;
+
 const STUDIO_NOTE = `Kamu nyambung ke Roblox Studio. Mulai dengan list_roblox_studios, list_roblox_skills, dan get_best_practices.
 Kalau place yang kebuka nggak jelas cocok sama brief, berhenti dan tulis itu di laporan, jangan ngubah apa pun.
 Buat masukin model atau audio dari file, ikutin skill rbx-import-asset. Upload bikin aset permanen, jadi upload tiap file sekali aja.`;
@@ -47,10 +53,11 @@ export class ClaudeBuilder implements Builder, Chatter {
   constructor(private ask: Ask) {}
 
   async build(task: Task, ctx: RunContext): Promise<string> {
-    const canUseTool: CanUseTool = async (tool, input, { signal }) =>
-      (await this.ask(task, "claude", { tool, input, onceOnly: PERMANENT.has(tool) }, signal))
-        ? { behavior: "allow", updatedInput: input }
-        : { behavior: "deny", message: "Pemilik game nolak aksi ini." };
+    const canUseTool: CanUseTool = async (tool, input, { signal }) => {
+      const { ok, note } = await this.ask(task, "claude", { tool, input, onceOnly: PERMANENT.has(tool) }, signal);
+      if (ok) return { behavior: "allow", updatedInput: input };
+      return { behavior: "deny", message: note ? `Pemilik game nolak aksi ini dan bilang: ${note}` : "Pemilik game nolak aksi ini." };
+    };
 
     const brief = `Brief yang udah disetujui pemilik game:\n\n${agreedBrief(task)}`;
     const assets = task.craft
@@ -64,7 +71,7 @@ export class ClaudeBuilder implements Builder, Chatter {
     const images = task.builderSession ? [] : (task.images ?? []);
     const refs = images.length ? "\n\nGambar yang dilampirin itu referensi dari pemilik game." : "";
 
-    const report = await run(`${brief}${assets}${refs}\n\n${job}`, images, task.builderSession, { ...claudeOptions(task.useStudio), canUseTool }, ctx, task.useStudio);
+    const report = await run(`${brief}${assets}${refs}\n\n${job}${task.useStudio ? `\n\n${STUDIO_RULES}` : ""}`, images, task.builderSession, { ...claudeOptions(task.useStudio), canUseTool }, ctx, task.useStudio);
     if (!report) throw new Error("Claude selesai tanpa laporan.");
     return report;
   }

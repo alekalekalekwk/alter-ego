@@ -10,12 +10,18 @@ export function agreedBrief(task: Task): string {
 
 export type Log = (kind: "message" | "tool" | "image" | "audio", text: string) => void;
 
+export interface Answer {
+  ok: boolean;
+  /** Alasan atau arahan dari user waktu nolak. */
+  note?: string;
+}
+
 export type Ask = (
   task: Task,
   lane: Asker,
   request: { tool: string; input: Record<string, unknown>; note?: string; onceOnly?: boolean },
   signal: AbortSignal,
-) => Promise<boolean>;
+) => Promise<Answer>;
 
 export interface RunContext {
   signal: AbortSignal;

@@ -40,6 +40,8 @@ Obrolan cuma bisa baca, jadi tetap bisa dipakai waktu ada task yang jalan. ChatG
 
 Cuma satu tahap task yang jalan di satu waktu, jadi dua AI nggak pernah ngubah game barengan.
 
+Waktu nolak permintaan Claude, lu bisa nulis arahan. Claude langsung nyesuaiin, dan ChatGPT ikut tahu waktu review.
+
 "Izinin selama task ini" berlaku buat semua pemakaian tool itu sampai task selesai. Buat `execute_luau`, itu artinya kode apa pun, jadi pakai seperlunya.
 
 ## Blender dan ElevenLabs

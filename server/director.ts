@@ -241,7 +241,11 @@ Audio yang udah di-generate jangan di-generate lagi: panggil creative_get_flow_r
   review(task: Task, ctx: RunContext): Promise<Review> {
     const work = task.report ? `Laporan Claude (ini klaim, bukan bukti):\n\n${task.report}` : "Task ini nggak pakai Claude, cuma aset.";
     const assets = task.craft ? `\n\nAset yang kamu bikin:\n\n${task.craft.files.map((f) => `- ${f}`).join("\n")}\n\n${task.craft.report}` : "";
-    const prompt = `Kerjaannya udah selesai. Brief yang disetujui pemilik game:
+    const prompt = `Kerjaannya udah selesai. Permintaan awal pemilik game:
+
+${task.request}
+
+Brief yang disetujui pemilik game:
 
 ${agreedBrief(task)}
 
@@ -252,6 +256,7 @@ Folder tasks/ isinya catatan otomatis dari app, bukan hasil kerja Claude.
 Audio nggak bisa kamu dengar, jadi bilang itu perlu didengar pemilik game.
 Nilai cuma berdasarkan brief. Pilih "revise" kalau ada kriteria yang nggak kepenuhi, "approve" kalau semuanya oke.
 Masalah kode dan Studio taruh di issues. Masalah model atau audio taruh di asset_issues. Dua-duanya kosong kalau approve.
+Nilai juga apakah hasilnya beneran ngasih efek yang diminta di permintaan awal, bukan cuma cocok di atas kertas.
 Selera kecil di luar brief taruh di summary.`;
     return this.turn(task, { threadId: task.directorThread, role: ROLE, tools: { studio: task.useStudio }, prompt, schema: REVIEW_SCHEMA }, ctx);
   }
@@ -322,7 +327,7 @@ Isi "task" cuma kalau dia jelas mau sesuatu dikerjain. Isi "art_direction" cuma 
         if (verdict !== "ask" || !task) return verdict === "allow";
         const paid = server === ELEVEN;
         const note = paid ? await this.price(threadId, call.tool, args) : undefined;
-        return this.ask(task, "chatgpt", { tool: call.tool, input: args, note, onceOnly: paid }, ctx.signal);
+        return (await this.ask(task, "chatgpt", { tool: call.tool, input: args, note, onceOnly: paid }, ctx.signal)).ok;
       };
       const cleanups = [
         this.codex.setGate(threadId, gate),

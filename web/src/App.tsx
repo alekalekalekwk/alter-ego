@@ -285,16 +285,23 @@ function Decision({ task, asks, act, error }: { task: Task; asks: Approval[]; ac
   const ask = asks[0];
 
   if (ask) {
-    const answer = (decision: string) => act(() => post(`approvals/${ask.id}`, { decision }));
+    const answer = async (decision: string) =>
+      (await act(() => post(`approvals/${ask.id}`, { decision, note: decision === "deny" ? note : undefined }))) && setNote("");
     return (
       <section className="decide" aria-label="Izin">
         <h3>{NAMES[ask.lane]} mau {ACTIONS[ask.tool] ?? `pakai ${ask.tool.replace(/^mcp__.+?__/, "")}`}</h3>
         <pre tabIndex={0}>{ask.detail}</pre>
+        {ask.lane === "claude" && (
+          <>
+            <label htmlFor="why">Arahan kalau ditolak (opsional)</label>
+            <textarea id="why" rows={1} value={note} onChange={(e) => setNote(e.target.value)} placeholder="Misalnya: taruh di ServerStorage aja" />
+          </>
+        )}
         {alert}
         <div className="row">
           <button className="primary" onClick={() => answer("once")}>Izinin sekali</button>
           {!ask.onceOnly && <button onClick={() => answer("task")}>Izinin selama task ini</button>}
-          <button onClick={() => answer("deny")}>Tolak</button>
+          <button onClick={() => answer("deny")}>{note.trim() && ask.lane === "claude" ? "Tolak dan kirim arahan" : "Tolak"}</button>
         </div>
       </section>
     );
