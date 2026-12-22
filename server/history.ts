@@ -11,8 +11,6 @@ export function cleanText(raw: string): string {
     .replace(/<\/?pasted_content\b[^>]*>/g, "")
     // Catatan lampiran dari Codex. Yang ditulis user ada di bawah "My request".
     .replace(/^\s*# Files (?:mentioned|pasted) by the user:[\s\S]*?\n## My request[^\n]*\n/, "")
-    // Gambarnya ada di disk, nggak bisa dibuka dari halaman app.
-    .replace(/!\[([^\]]*)\]\((?!https?:)[^)]*\)/g, (_, alt) => `_(gambar${alt ? `: ${alt}` : ""})_`)
     .replace(/\n{3,}/g, "\n\n")
     .trim();
   return text.length > MAX_LINE ? `${text.slice(0, MAX_LINE)}…` : text;

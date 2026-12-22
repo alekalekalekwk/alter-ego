@@ -1,7 +1,7 @@
 import { type KeyboardEvent, lazy, Suspense, useEffect, useRef, useState } from "react";
 import type { Artifact, Task } from "../../shared.ts";
 import { Icon } from "./icons.tsx";
-import { Dialog, Mark } from "./ui.tsx";
+import { Mark, useApp } from "./ui.tsx";
 
 const Model = lazy(() => import("./Model.tsx"));
 const url = (a: Artifact) => `/media/${a.media}`;
@@ -39,7 +39,7 @@ function tabsFor(task: Task, stage: string, attempt: number): Tab[] {
 export function Evidence({ task, stage, attempt, onComment }: { task: Task; stage: string; attempt: number; onComment: (text: string) => void }) {
   const tabs = tabsFor(task, stage, attempt);
   const [key, setKey] = useState<string | null>(null);
-  const [big, setBig] = useState<Artifact | null>(null);
+  const { view } = useApp();
   const tab = tabs.find((t) => t.key === key) ?? tabs[0];
   if (!tab) return <p className="empty">Belum ada media dari versi ini. Cek kriteria dan laporannya di bawah.</p>;
   const [a] = tab.items as [Artifact];
@@ -53,7 +53,7 @@ export function Evidence({ task, stage, attempt, onComment }: { task: Task; stag
       {a.kind === "image" && (
         <div className="pictures">
           {tab.items.map((i, n) => (
-            <button key={i.id} type="button" aria-label={`Perbesar ${label(i, n)}`} onClick={() => setBig(i)}>
+            <button key={i.id} type="button" aria-label={`Perbesar ${label(i, n)}`} onClick={() => view(tab.items.map((x) => ({ src: url(x), name: short(x), note: `Versi ${x.attempt}, sha256 ${x.hash.slice(0, 12)}`, reveal: { path: "artifact", data: { taskId: task.id, artifactId: x.id } } })), n)}>
               <img src={url(i)} alt={label(i, n)} />
               {tab.items.length > 1 && <span>{i.attempt !== attempt ? `Versi ${i.attempt}` : tab.items.every((x) => x.attempt === attempt) ? label(i, n) : `Versi ${attempt}`}</span>}
             </button>
@@ -62,7 +62,6 @@ export function Evidence({ task, stage, attempt, onComment }: { task: Task; stag
       )}
       {a.kind === "video" && <Video key={tab.key} items={tab.items} onComment={onComment} />}
       {a.kind === "audio" && <Audio item={a} />}
-      {big && <Dialog title={short(big)} className="wide" onClose={() => setBig(null)}><img src={url(big)} alt={short(big)} /><p>{big.name}, sha256 {big.hash.slice(0, 12)}</p></Dialog>}
     </div>
   );
 }

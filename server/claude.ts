@@ -193,12 +193,17 @@ async function run(text: string, images: string[], session: string | null, optio
   ctx.signal.addEventListener("abort", abort);
   try {
     let report = "";
+    let writing = "";
     const prompt = images.length ? message(text, images) : text;
-    for await (const msg of query({ prompt, options: { ...options, abortController, resume: session ?? undefined } })) {
+    for await (const msg of query({ prompt, options: { ...options, abortController, resume: session ?? undefined, includePartialMessages: !!ctx.partial } })) {
       if (msg.type === "system" && msg.subtype === "init") {
         ctx.remember(msg.session_id);
         const studio = msg.mcp_servers.find((s) => s.name === STUDIO);
         if (more.needStudio && studio?.status === "failed") throw new Error("Claude nggak bisa nyambung ke Roblox Studio.");
+      }
+      if (msg.type === "stream_event" && !msg.parent_tool_use_id) {
+        if (msg.event.type === "message_start") writing = "";
+        if (msg.event.type === "content_block_delta" && msg.event.delta.type === "text_delta") ctx.partial?.((writing += msg.event.delta.text));
       }
       if (msg.type === "assistant" && !msg.parent_tool_use_id) {
         for (const block of msg.message.content) {

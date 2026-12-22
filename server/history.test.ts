@@ -8,7 +8,7 @@ test("catatan sistem dibuang, isi tempelan user tetap ada", () => {
   assert.equal(cleanText('<pasted_content id="ab">isi</pasted_content id="ab">'), "isi");
   assert.equal(cleanText("<command-name>/x</command-name>"), "");
   assert.equal(cleanText("# Files mentioned by the user:\n\n## a.png: /x/a.png\n\n## My request:\ngas bro"), "gas bro");
-  assert.equal(cleanText("![Hasil](/Users/x/a.png) ![b](https://x.id/b.png)"), "_(gambar: Hasil)_ ![b](https://x.id/b.png)");
+  assert.equal(cleanText("![Hasil](/Users/x/a.png) ![b](https://x.id/b.png)"), "![Hasil](/Users/x/a.png) ![b](https://x.id/b.png)");
   assert.equal(cleanText("a".repeat(5000)).length, 4001);
 });
 

@@ -196,6 +196,8 @@ export interface Thread {
   topic: string | null;
   pinned: boolean;
   archived: boolean;
+  /** Dihapus owner, tapi masih bisa dipulihin. */
+  deletedAt?: number | null;
   /** Judulnya masih boleh diganti ChatGPT. */
   autoTitle: boolean;
   createdAt: number;
@@ -283,6 +285,7 @@ export interface Snapshot {
   roles: (Role & { status: RoleStatus })[];
   roleError: string | null;
   threads: Thread[];
+  trash: Thread[];
   tasks: Task[];
   /** Izin yang nunggu, plus aksi yang hasilnya nggak pasti. */
   actions: Action[];
@@ -291,7 +294,18 @@ export interface Snapshot {
   activeTaskId: string | null;
   queue: string[];
   chat: { threadId: string; lane: Lane } | null;
+  /** Folder dan situs yang boleh jadi sumber gambar. */
+  folders: string[];
+  hosts: string[];
 }
+
+/** Kondisi satu gambar yang disebut di pesan. */
+export type Picture =
+  | { state: "ready"; media: string; name: string; path: string | null }
+  | { state: "locked"; folders: { path: string; label: string }[] }
+  | { state: "remote"; host: string }
+  | { state: "cloud" | "missing" | "denied"; path: string }
+  | { state: "blocked"; why: string };
 
 export const RUNNING: State[] = ["briefing", "working", "reviewing"];
 export const WAITING: State[] = ["brief_ready", "result_ready", "reconcile", "failed"];

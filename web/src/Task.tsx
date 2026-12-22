@@ -1,10 +1,10 @@
 import { useState } from "react";
-import Markdown from "react-markdown";
 import {
   type Action as Act_, bestReview, type Brief, COORDINATOR, type Criterion, type EvidenceKind, RUNNING, type Stage, STATE_LABEL, tally, type Task,
 } from "../../shared.ts";
 import { Evidence } from "./Media.tsx";
 import { Diff } from "./Panel.tsx";
+import { Rich } from "./Rich.tsx";
 import { Action, Dialog, List, Mark, Person, useApp } from "./ui.tsx";
 import { post } from "./useStudio.ts";
 
@@ -115,8 +115,8 @@ export function BriefMore({ brief: b }: { brief: Brief }) {
     <div className="more">
       {b.scope.length > 0 && <><h3>Lingkup</h3><List items={b.scope} /></>}
       {b.risks.length > 0 && <><h3>Risiko</h3><List items={b.risks} /></>}
-      {b.visual_direction && <><h3>Arah visual</h3><Markdown>{b.visual_direction}</Markdown></>}
-      {b.technical_notes && <><h3>Catatan teknis</h3><Markdown>{b.technical_notes}</Markdown></>}
+      {b.visual_direction && <><h3>Arah visual</h3><Rich text={b.visual_direction} /></>}
+      {b.technical_notes && <><h3>Catatan teknis</h3><Rich text={b.technical_notes} /></>}
       {b.references.length > 0 && <><h3>Acuan</h3><List items={b.references} /></>}
     </div>
   );
@@ -151,7 +151,7 @@ function Result({ task }: { task: Task }) {
       )}
       <Person id={COORDINATOR} note={last.selfReview ? "Art Director, model yang sama dengan pembuatnya" : undefined} />
       <h2>{shown.headline}</h2>
-      <Markdown>{shown.summary}</Markdown>
+      <Rich text={shown.summary} />
       <Checks task={task} open={o.tone !== "pass" && tally(task).total <= 3} />
       <button type="button" className="disclose" onClick={() => panel({ kind: "task", id: task.id })}>Riwayat dan serah terima</button>
     </>

@@ -31,6 +31,21 @@ export async function upload(file: File): Promise<string> {
   return fetch("/api/images", { method: "POST", headers: { "content-type": "image/jpeg" }, body: blob }).then(read<{ name: string }>).then((o) => o.name);
 }
 
+/** Jawaban yang lagi ditulis, per obrolan. */
+export interface Partial { threadId: string; lane: string; text: string }
+const writers = new Set<(p: Partial) => void>();
+export function usePartial(threadId: string, active: boolean) {
+  const [text, setText] = useState("");
+  useEffect(() => {
+    setText("");
+    if (!active) return;
+    const fn = (p: Partial) => p.threadId === threadId && setText(p.text);
+    writers.add(fn);
+    return () => void writers.delete(fn);
+  }, [threadId, active]);
+  return text;
+}
+
 type Listener = (e: TimelineEvent) => void;
 const listeners = new Set<Listener>();
 
@@ -44,6 +59,10 @@ export function useStudio() {
     source.addEventListener("event", (e) => {
       const event = JSON.parse(e.data);
       for (const fn of listeners) fn(event);
+    });
+    source.addEventListener("partial", (e) => {
+      const p = JSON.parse(e.data);
+      for (const fn of writers) fn(p);
     });
     source.onopen = () => setOnline(true);
     source.onerror = () => setOnline(false);

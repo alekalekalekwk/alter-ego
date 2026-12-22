@@ -1,8 +1,8 @@
 import { useEffect, useMemo, useState } from "react";
-import Markdown from "react-markdown";
 import { type Action as Item, type Artifact, type Task, type Thread } from "../../shared.ts";
 import { BriefMore, Tally } from "./Task.tsx";
 import { DecisionCard } from "./Thread.tsx";
+import { Rich } from "./Rich.tsx";
 import { Action, Mark, tint, useApp, when } from "./ui.tsx";
 import { load, post, useEvents } from "./useStudio.ts";
 
@@ -33,6 +33,19 @@ export function Diff({ before, after }: { before: string; after: string }) {
   );
 }
 
+/** Sumber gambar yang udah diizinin owner. */
+function Access() {
+  const { s } = useApp();
+  const all = [...s.folders, ...s.hosts];
+  return (
+    <section>
+      <h3>Sumber gambar yang diizinin</h3>
+      {all.length ? <ul className="access">{all.map((f) => <li key={f}><span title={f}>{f.replace(/^\/Users\/[^/]+/, "~")}</span><Action run={() => post("pictures/revoke", { what: f })} label={`Cabut ${f}`}>Cabut</Action></li>)}</ul>
+        : <p className="empty">Belum ada. Izinnya diminta waktu ada gambar dari folder atau situs baru.</p>}
+    </section>
+  );
+}
+
 export function ContextPanel({ thread, onImport }: { thread: Thread | undefined; onImport: () => void }) {
   const { s } = useApp();
   const here = s.decisions.filter((d) => d.status !== "released" && (d.project || d.threadId === thread?.id || (d.topic && d.topic === thread?.topic)));
@@ -55,6 +68,8 @@ export function ContextPanel({ thread, onImport }: { thread: Thread | undefined;
         </section>
       )}
 
+      <Access />
+
       <section>
         <h3>Keputusan</h3>
         {here.length ? here.map((d) => <DecisionCard key={d.id} d={d} />) : <p className="empty">Belum ada. Kunci dari pesan di obrolan, atau nanti otomatis kecatat waktu lu nerima hasil.</p>}
@@ -64,7 +79,7 @@ export function ContextPanel({ thread, onImport }: { thread: Thread | undefined;
         <h3>Arah visual</h3>
         {empty
           ? <><p className="empty">Masih kosong. Minta ChatGPT nyusun, atau ambil dari chat lama.</p><button type="button" onClick={onImport}>Pilih percakapan lama</button></>
-          : <details><summary>Lihat isinya</summary><Markdown>{s.visual.text}</Markdown></details>}
+          : <details><summary>Lihat isinya</summary><Rich text={s.visual.text} /></details>}
         <Versions />
       </section>
 
@@ -160,7 +175,7 @@ function Handoffs({ id, stamp }: { id: string; stamp: number }) {
   const [items, set] = useState<{ name: string; text: string }[] | null>(null);
   useEffect(() => void load<{ name: string; text: string }[]>(`tasks/${id}/handoffs`).then(set, () => set([])), [id, stamp]);
   if (!items?.length) return <p className="empty">Belum ada paket yang dikirim.</p>;
-  return <>{items.map((h) => <Fold key={h.name} title={h.name}><Markdown>{h.text}</Markdown></Fold>)}</>;
+  return <>{items.map((h) => <Fold key={h.name} title={h.name}><Rich text={h.text} /></Fold>)}</>;
 }
 
 function Actions({ id, stamp, name }: { id: string; stamp: number; name: (id: string) => string }) {

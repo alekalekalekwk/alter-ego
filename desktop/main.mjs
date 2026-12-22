@@ -1,7 +1,7 @@
 import { spawn } from "node:child_process";
 import { homedir } from "node:os";
 import { join } from "node:path";
-import { app, BrowserWindow, dialog, Menu, nativeTheme, shell } from "electron";
+import { app, BrowserWindow, dialog, ipcMain, Menu, nativeTheme, shell } from "electron";
 
 const RES = process.resourcesPath;
 const HOME = homedir();
@@ -38,6 +38,8 @@ function startServer() {
     // App yang dibuka dari Finder nggak dapet PATH dari Terminal, padahal Codex dipasang di sini.
     PATH: [join(HOME, ".local/bin"), "/opt/homebrew/bin", "/usr/local/bin", process.env.PATH ?? "/usr/bin:/bin"].join(":"),
     ELECTRON_RUN_AS_NODE: "1",
+    // Gambar iCloud yang lama keunduh jangan sampai nahan pembacaan file lain.
+    UV_THREADPOOL_SIZE: "16",
     PORT: "0",
     DUO_WEB: join(RES, "web"),
     DUO_CLAUDE_BIN: join(RES, "claude"),
@@ -72,7 +74,7 @@ function show() {
   win = new BrowserWindow({
     width: 1280, height: 860, minWidth: 420, minHeight: 560,
     title: "Duo Studio", titleBarStyle: "hiddenInset", backgroundColor: nativeTheme.shouldUseDarkColors ? "#191C1E" : "#F8F9F6",
-    webPreferences: { contextIsolation: true, sandbox: true, nodeIntegration: false },
+    webPreferences: { contextIsolation: true, sandbox: true, nodeIntegration: false, preload: join(import.meta.dirname, "preload.cjs") },
   });
   const { webContents } = win;
   // Jendela app cuma buat Duo Studio. Link ke situs lain dibuka di browser biasa.
@@ -89,11 +91,24 @@ function show() {
     e.preventDefault();
     outside(e.url);
   });
-  webContents.session.setPermissionRequestHandler((_, permission, done) => done(permission === "notifications"));
+  webContents.session.setPermissionRequestHandler((_, permission, done) => done(["notifications", "clipboard-sanitized-write"].includes(permission)));
+  webContents.on("context-menu", (_, p) => {
+    if (p.isEditable) Menu.buildFromTemplate([{ role: "undo" }, { type: "separator" }, { role: "cut" }, { role: "copy" }, { role: "paste" }, { role: "selectAll" }]).popup({ window: win });
+    else if (p.selectionText.trim()) Menu.buildFromTemplate([{ role: "copy" }]).popup({ window: win });
+  });
   win.on("page-title-updated", (_, title) => app.dock?.setBadge(title.match(/^\((\d+)\)/)?.[1] ?? ""));
   win.on("closed", () => (win = null));
   void win.loadURL(origin);
 }
+
+/** Menu klik kanan bawaan macOS. Halaman cuma ngirim tulisan, dan dikasih tahu nomor yang dipilih. */
+ipcMain.handle("menu", (e, labels) => {
+  if (!origin || e.senderFrame?.origin !== origin || !Array.isArray(labels)) return -1;
+  return new Promise((done) => {
+    const items = labels.slice(0, 12).map((label, i) => ({ label: String(label).slice(0, 60), click: () => done(i) }));
+    Menu.buildFromTemplate(items).popup({ window: win, callback: () => setTimeout(done, 50, -1) });
+  });
+});
 
 app.on("before-quit", (e) => {
   if (quitting) return;

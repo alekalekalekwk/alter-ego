@@ -215,6 +215,11 @@ const agents: Agents = {
       ctx.remember("sim");
       await wait(600, ctx.signal);
       if (text.startsWith("Jawaban dari")) return answer({ reply: "Kita uji dua momen: waktu pemain mulai curiga sama cara jalannya, dan waktu dia tahu harus menjauh. Badan bungkuk versi B dipertahanin.", decisions: [{ text: "Pakai versi B: badan bungkuk, topi lebar, marker Hit di detik 2,0.", project: false }] });
+      if (/^tulis persis:/i.test(text)) {
+        const reply = text.replace(/^tulis persis:\s*/i, "");
+        for (let i = 40; i < reply.length; i += 40) ctx.partial?.(reply.slice(0, i)), await wait(80, ctx.signal);
+        return answer({ reply, title: "Contoh isi pesan" });
+      }
       const kind = /^(gimana|menurut|apa|kenapa)/i.test(text.trim()) ? null : topicOf(text);
       const [title, topic] = kind ? TOPIC[kind]! : [null, null];
       if (kind) return answer({ reply: "Siap. Gua susun brief-nya, nanti lu tinggal setujui.", title, topic, task: { request: text } });

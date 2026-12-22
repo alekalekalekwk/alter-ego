@@ -1,7 +1,7 @@
 {
   "name": "duo-studio",
   "private": true,
-  "version": "0.2.0",
+  "version": "0.3.0",
   "type": "module",
   "scripts": {
     "dev": "vite build web --logLevel warn && tsx server/index.ts",
@@ -16,6 +16,8 @@
     "react": "^19.3.1",
     "react-dom": "^19.3.1",
     "react-markdown": "^10.1.0",
+    "rehype-highlight": "^7.0.2",
+    "remark-gfm": "^4.0.1",
     "three": "^0.188.0",
     "zod": "^4.6.7"
   },

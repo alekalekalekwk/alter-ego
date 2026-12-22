@@ -10,7 +10,8 @@ import { build } from "esbuild";
 
 const ROOT = resolve(import.meta.dirname, "..");
 const OUT = `${ROOT}/dist/Duo Studio.app`;
-const TARGET = "/Applications/Duo Studio.app";
+/** Lokasi lain bisa dikasih buat nyoba dulu sebelum dipasang: node desktop/build.mjs "/path/Duo Studio.app" */
+const TARGET = process.argv[2] ?? "/Applications/Duo Studio.app";
 const ID = "id.duostudio.app";
 const require = createRequire(`${ROOT}/package.json`);
 const run = (cmd, ...args) => execFileSync(cmd, args.map(String), { stdio: ["ignore", "pipe", "inherit"], encoding: "utf8" });
@@ -27,6 +28,7 @@ run("mv", `${OUT}/Contents/MacOS/Electron`, `${OUT}/Contents/MacOS/Duo Studio`);
 for (const key of ["CFBundleName", "CFBundleDisplayName", "CFBundleExecutable"]) plist(info, key, "Duo Studio");
 plist(info, "CFBundleIdentifier", ID);
 plist(info, "CFBundleIconFile", "duo.icns");
+for (const [where, name] of [["Documents", "Dokumen"], ["Desktop", "Desktop"], ["Downloads", "Unduhan"]]) plist(info, `NS${where}FolderUsageDescription`, `Buat nampilin gambar dari folder ${name} yang lu izinin di obrolan.`);
 rmSync(`${res}/default_app.asar`, { force: true });
 rmSync(`${res}/electron.icns`, { force: true });
 
@@ -36,8 +38,8 @@ try {
 } catch {}
 
 mkdirSync(`${res}/app`);
-cpSync(`${ROOT}/desktop/main.mjs`, `${res}/app/main.mjs`);
-writeFileSync(`${res}/app/package.json`, JSON.stringify({ name: "duo-studio", productName: "Duo Studio", version: "0.2.0", main: "main.mjs" }));
+for (const f of ["main.mjs", "preload.cjs"]) cpSync(`${ROOT}/desktop/${f}`, `${res}/app/${f}`);
+writeFileSync(`${res}/app/package.json`, JSON.stringify({ name: "duo-studio", productName: "Duo Studio", version: "0.3.0", main: "main.mjs" }));
 
 await build({
   entryPoints: [`${ROOT}/server/index.ts`],

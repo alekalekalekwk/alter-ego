@@ -133,3 +133,51 @@ test("chat lama jadi obrolan baru, dan cabang bawa isi sampai pesan yang dipilih
   assert.equal(s.chats.at(-1)!.session, null);
   assert.match(s.chats.at(-1)!.context, /warna atap/);
 });
+
+test("edit pesan bikin cabang, dan riwayat lama nggak berubah", async () => {
+  let n = 0;
+  const s = setup({ chat: (_i, ctx) => (ctx.turn?.("sesi-asli", `giliran-${++n}`), answer(`jawaban ${n}`)) });
+  const { threadId, done } = s.chat.send(null, "auto", "satu ![a](/x/a.png)", []);
+  await done;
+  await s.chat.send(threadId, "auto", "dua", []).done;
+  const before = lines(s.store, threadId);
+  const second = s.store.events(threadId).find((e) => e.text === "dua")!;
+  const old = s.store.events(threadId)[0]!;
+  s.store.set(`pic:${old.id}:/x/a.png`, { media: "m" });
+  const edited = s.chat.edit(threadId, second.id, "dua versi baru");
+  await edited.done;
+  assert.deepEqual(lines(s.store, threadId), before);
+  assert.deepEqual(lines(s.store, edited.threadId), ["lu:message:satu ![a](/x/a.png)", "chatgpt:message:jawaban 1", "lu:message:dua versi baru", "chatgpt:message:jawaban 3"]);
+  const last = s.chats.at(-1)!;
+  assert.deepEqual([last.session, last.from], [null, { session: "sesi-asli", turn: "giliran-1" }]);
+  assert.doesNotMatch(last.context, /dua/);
+  assert.deepEqual(s.store.get(`pic:${s.store.events(edited.threadId)[0]!.id}:/x/a.png`), { media: "m" });
+  assert.throws(() => s.chat.edit(threadId, before.length + 99, "x"), /nggak bisa diubah/);
+});
+
+test("jawab ulang nggak bikin task dua kali", async () => {
+  const s = setup({ chat: () => answer("siap", { task: { request: "Bikin lampu" }, decisions: [{ text: "x", project: false }] }) });
+  const { threadId, done } = s.chat.send(null, "auto", "bikinin lampu", []);
+  await done;
+  await s.until(s.store.tasks()[0]!.id, "brief_ready");
+  await s.chat.retry(threadId).done;
+  assert.equal(s.store.tasks().length, 1);
+  assert.equal(s.store.decisions().length, 1);
+  assert.match(s.chats.at(-1)!.text, /bikinin lampu/);
+  assert.equal(lines(s.store, threadId).filter((l) => l === "chatgpt:message:siap").length, 2);
+});
+
+test("obrolan yang dihapus bisa dipulihin, dan task serta keputusannya tetap ada", async () => {
+  const s = setup();
+  const id = s.store.newThread("Dummy", "Lighting").id;
+  s.flow.lock(id, { text: "Warna hangat", source: "Owner", project: false });
+  const task = await s.begin("lampu", id);
+  await s.until(task, "result_ready");
+  s.store.saveThread({ ...s.store.thread(id)!, deletedAt: 1 });
+  assert.equal(s.store.threads().length, 0);
+  assert.equal(s.store.everyThread().length, 1);
+  assert.equal(s.store.task(task)!.state, "result_ready");
+  assert.equal(s.store.decisions().length, 1);
+  await s.chat.send(id, "auto", "balik lagi", []).done;
+  assert.equal(s.store.threads()[0]!.id, id);
+});

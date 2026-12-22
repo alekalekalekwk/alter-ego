@@ -5,7 +5,7 @@ import { test } from "node:test";
 import { brief, crit, stage, verdict } from "../fixtures/fake.ts";
 import type { Artifact, Stage, Task } from "../shared.ts";
 import { search } from "./app.ts";
-import { readCredits } from "./director.ts";
+import { partialReply, readCredits } from "./director.ts";
 import { settle } from "./evidence.ts";
 import { mergeRoles, Roles } from "./roles.ts";
 import { Store } from "./store.ts";
@@ -95,4 +95,11 @@ test("cari judul, isi pesan, id task, dan nama aset", () => {
   store.save({ id: "ab12", threadId: t.id, title: "Bangku", artifacts: [{ name: "assets/bangku.glb" }], createdAt: 1 } as never);
   for (const q of ["rework", "monst", "kaki kanan", "ab12", "bangku.glb", "100%"]) assert.equal(search(store, q).length, 1, q);
   assert.equal(search(store, "0_").length, 0);
+});
+
+test("jawaban yang belum selesai ditulis tetap kebaca", () => {
+  const full = JSON.stringify({ reply: 'Baris "satu"\n![a](/x/é.png) 👋', title: null });
+  for (let i = 0; i <= full.length; i++) assert.ok('Baris "satu"\n![a](/x/é.png) 👋'.startsWith(partialReply(full.slice(0, i))));
+  assert.equal(partialReply(full), 'Baris "satu"\n![a](/x/é.png) 👋');
+  assert.equal(partialReply("lagi baca file"), "");
 });

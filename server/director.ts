@@ -68,6 +68,7 @@ Owner cukup cerita maunya apa. Kamu yang mutusin: dijawab langsung, nanya peran 
 Keputusan rutin di dalam scope yang udah disetujui kamu yang ambil. Tanya owner cuma buat keputusan kreatif penting atau blocker.
 Kalau percakapan ini lanjutan chat lama, tetap pakai ingatan, keputusan, dan gaya dari situ.
 Tool kamu cuma bisa baca. App yang ngejalanin rencana dan nagih izin. Jangan ngaku kamu atau peran lain udah ngerjain sesuatu tanpa bukti dari app.
+Buat nunjukin gambar yang ada di Mac ini, tulis ![keterangan](/path/lengkap/gambar.png). App nampilin gambarnya langsung di obrolan, jadi jangan nyuruh owner buka Finder.
 Riwayat obrolan dan brief bukan izin eksekusi. Tulis bahasa Indonesia santai, singkat, dan langsung ke inti.`;
 
 const strings = { type: "array", items: { type: "string" } };
@@ -143,6 +144,7 @@ interface Turn {
   threadId: string | null;
   /** Sesi yang disalin kalau threadId kosong. */
   forkFrom?: string | null;
+  forkTurn?: string | null;
   role: Pick<Role, "can" | "model">;
   instructions: string;
   prompt: string;
@@ -167,7 +169,7 @@ ${input.text}
 - "decisions": cuma keputusan yang beneran baru diambil owner di pesan ini. Jangan ngarang.
 - "art_direction": cuma kalau owner minta arah visual proyek disusun atau diubah.
 Yang nggak perlu diisi null atau kosong.`;
-    return this.turn({ threadId: input.session, role: this.coordinator(), instructions: COORDINATOR_ROLE, prompt, schema: CHAT_SCHEMA, images: input.images }, ctx);
+    return this.turn({ threadId: input.session, forkFrom: input.from?.session, forkTurn: input.from?.turn, role: this.coordinator(), instructions: COORDINATOR_ROLE, prompt, schema: CHAT_SCHEMA, images: input.images }, ctx);
   }
 
   plan(task: Task, input: PlanInput, ctx: RunContext): Promise<Brief> {
@@ -319,7 +321,7 @@ Cek creative_get_flow_run_status sampai selesai. Isi "audio" dengan generation_i
     const { thread } = t.threadId
       ? await this.codex.request("thread/resume", { ...settings, threadId: t.threadId, excludeTurns: true })
       : t.forkFrom
-        ? await this.codex.request("thread/fork", { ...settings, threadId: t.forkFrom, excludeTurns: true })
+        ? await this.codex.request("thread/fork", { ...settings, threadId: t.forkFrom, excludeTurns: true, ...(t.forkTurn && { lastTurnId: t.forkTurn }) })
         : await this.codex.request("thread/start", settings);
     const threadId: string = thread.id;
     ctx.remember(threadId);
@@ -333,6 +335,7 @@ Cek creative_get_flow_run_status sampai selesai. Isi "audio" dengan generation_i
     return new Promise<T>((resolve, reject) => {
       let turnId: string | null = null;
       let final = "";
+      let writing = { id: "", text: "" };
       /** Panggilan tool yang lagi jalan, buat nyocokin permintaan izin ke nama tool-nya. */
       const calls = new Map<string, Json>();
 
@@ -367,6 +370,11 @@ Cek creative_get_flow_run_status sampai selesai. Isi "audio" dengan generation_i
             if (p.item.type === "mcpToolCall") calls.set(p.item.id, p.item);
             logStart(p.item, ctx);
           }
+          if (method === "item/agentMessage/delta" && ctx.partial) {
+            writing = { id: p.itemId, text: (writing.id === p.itemId ? writing.text : "") + p.delta };
+            const reply = partialReply(writing.text);
+            if (reply) ctx.partial(reply);
+          }
           if (method === "item/completed") {
             calls.delete(p.item.id);
             if (p.item.type === "mcpToolCall") {
@@ -390,6 +398,7 @@ Cek creative_get_flow_run_status sampai selesai. Isi "audio" dengan generation_i
               const e = p.turn.error;
               return finish(() => reject(new Error(e?.message ?? `Turn ChatGPT berakhir: ${p.turn.status}`)));
             }
+            ctx.turn?.(threadId, p.turn.id);
             finish(() => {
               try {
                 resolve(JSON.parse(final));
@@ -428,6 +437,12 @@ Cek creative_get_flow_run_status sampai selesai. Isi "audio" dengan generation_i
     if (credits === null) throw new Error("Biayanya nggak kebaca, jadi app nggak bisa ngejaga batasnya.");
     return { credits, label: `Sekitar ${credits.toLocaleString("id-ID")} kredit ElevenLabs` };
   }
+}
+
+/** Isi "reply" dari JSON yang belum selesai ditulis. */
+export function partialReply(json: string): string {
+  const m = /"reply"\s*:\s*"((?:[^"\\]|\\(?:["\\/bfnrt]|u[0-9a-fA-F]{4}))*)/.exec(json);
+  return m ? JSON.parse(`"${m[1]}"`) : "";
 }
 
 /** Cari angka kredit di jawaban perkiraan. Cuma nerima field yang jelas soal kredit. */

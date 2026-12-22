@@ -6,7 +6,7 @@ import type { Artifact } from "../shared.ts";
 import { DATA } from "./config.ts";
 
 const KINDS: Record<string, [Artifact["kind"], string]> = {
-  ".png": ["image", "image/png"], ".jpg": ["image", "image/jpeg"], ".jpeg": ["image", "image/jpeg"], ".webp": ["image", "image/webp"],
+  ".png": ["image", "image/png"], ".jpg": ["image", "image/jpeg"], ".jpeg": ["image", "image/jpeg"], ".webp": ["image", "image/webp"], ".gif": ["image", "image/gif"],
   ".mp3": ["audio", "audio/mpeg"], ".wav": ["audio", "audio/wav"], ".ogg": ["audio", "audio/ogg"],
   ".mp4": ["video", "video/mp4"], ".webm": ["video", "video/webm"], ".mov": ["video", "video/quicktime"],
   ".glb": ["model", "model/gltf-binary"],

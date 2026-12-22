@@ -3,7 +3,7 @@ import { type IncomingMessage, type ServerResponse, createServer } from "node:ht
 import type { AddressInfo } from "node:net";
 import { extname, resolve, sep } from "node:path";
 import { z } from "zod";
-import type { RoleStatus, Snapshot, Thread, VisualProposal } from "../shared.ts";
+import type { RoleStatus, Snapshot, Thread, TimelineEvent, VisualProposal } from "../shared.ts";
 import type { Agents } from "./agents.ts";
 import { ensureArtDirection, oldVersions, readArtDirection, readOldVersion, saveArtDirection } from "./art-direction.ts";
 import { Chat } from "./chat.ts";
@@ -15,6 +15,7 @@ import { Ledger } from "./ledger.ts";
 import { takeLock } from "./lock.ts";
 import { sendMedia } from "./media.ts";
 import { writeNotes } from "./memory.ts";
+import { Pictures, show } from "./pictures.ts";
 import type { Roles } from "./roles.ts";
 import { Store } from "./store.ts";
 
@@ -24,8 +25,14 @@ const Note = z.string().max(20_000);
 const Body = {
   send: z.object({ threadId: Id.nullable(), to: Id, text: Note, images: Images }),
   adopt: z.object({ from: z.enum(["codex", "claude"]), chatId: Id }),
-  thread: z.object({ title: z.string().trim().min(1).max(80), topic: z.string().trim().max(40).nullable(), pinned: z.boolean(), archived: z.boolean() }).partial(),
+  thread: z.object({ title: z.string().trim().min(1).max(80), topic: z.string().trim().max(40).nullable(), pinned: z.boolean(), archived: z.boolean(), deleted: z.boolean() }).partial(),
   event: z.object({ eventId: z.number().int() }),
+  edit: z.object({ eventId: z.number().int(), text: Note }),
+  ref: z.object({ eventId: z.number().int(), src: z.string().min(1).max(4_000) }),
+  folder: z.object({ eventId: z.number().int(), src: z.string().min(1).max(4_000), folder: z.string().min(2).max(2_000) }),
+  what: z.object({ what: z.string().min(1).max(2_000) }),
+  shown: z.object({ image: z.string().refine(isImage).optional(), taskId: Id.optional(), artifactId: Id.optional() }),
+  draft: z.object({ id: z.string().max(100), text: Note, images: Images }),
   version: z.object({ version: z.number().int() }),
   accept: z.object({ kind: z.enum(["full", "partial"]) }),
   revise: z.object({ note: Note, who: Id.default("auto") }),
@@ -115,6 +122,9 @@ export function start({ roles, build, simulation = false, onStop }: { roles: Rol
     })),
     roleError: roles.error,
     threads: store.threads(),
+    trash: store.everyThread().filter((t) => t.deletedAt),
+    folders: pictures.folders(),
+    hosts: pictures.hosts(),
     tasks: store.tasks(),
     actions: store.openActions(),
     decisions: store.decisions(),
@@ -133,17 +143,21 @@ export function start({ roles, build, simulation = false, onStop }: { roles: Rol
       if (clients.size) push("state", snapshot());
     });
   };
-  const event = (e: unknown) => push("event", e);
+  const pictures = new Pictures(store, changed);
+  const event = (e: TimelineEvent) => {
+    push("event", e);
+    if (e.kind === "message") pictures.capture(e.id, e.text);
+  };
   const ledger = new Ledger(store, { changed, log: (taskId, lane, kind, text) => event(store.addEvent({ taskId, lane, kind, text })) });
   const flow = new Flow(store, agents, roles, ledger, { changed, event, saved: writeNotes });
-  const chat = new Chat(store, agents, roles, flow, { changed, event });
+  const chat = new Chat(store, agents, roles, flow, { changed, event, partial: (p) => push("partial", p) });
   flow.recover(ledger.recover());
   chat.recover();
 
-  const patchThread = (id: string, patch: Partial<Thread>) => {
+  const patchThread = (id: string, { deleted, ...patch }: Partial<Thread> & { deleted?: boolean }) => {
     const t = store.thread(id);
     if (!t) throw new BadAction("Obrolannya nggak ketemu.");
-    store.saveThread({ ...t, ...patch, autoTitle: patch.title || patch.topic !== undefined ? false : t.autoTitle });
+    store.saveThread({ ...t, ...patch, ...(deleted !== undefined && { deletedAt: deleted ? Date.now() : null }), autoTitle: patch.title || patch.topic !== undefined ? false : t.autoTitle });
   };
   const eventIn = (threadId: string, eventId: number) => {
     const e = store.event(eventId);
@@ -167,6 +181,8 @@ export function start({ roles, build, simulation = false, onStop }: { roles: Rol
     if (kind === "tasks" && id && action === "handoffs") return handoffs(id);
     if (kind === "visual" && id === "versions") return oldVersions();
     if (kind === "visual" && id === "version") return { text: readOldVersion(query.get("name") ?? "") };
+    if (kind === "picture") return pictures.state(Number(id), query.get("src") ?? "");
+    if (kind === "drafts") return store.get("drafts") ?? {};
     if (kind === "search") return search(store, query.get("q") ?? "");
   }
 
@@ -183,6 +199,11 @@ export function start({ roles, build, simulation = false, onStop }: { roles: Rol
       return { threadId: await chat.adopt(from, chatId) };
     }
     if (kind === "threads" && id) {
+      if (action === "retry") return void chat.retry(id), ok;
+      if (action === "edit") {
+        const { eventId, text } = Body.edit.parse(data);
+        return { threadId: chat.edit(id, eventId, text).threadId };
+      }
       if (action === "branch") return { threadId: chat.branch(id, Body.event.parse(data).eventId) };
       if (action === "task") {
         const e = eventIn(id, Body.event.parse(data).eventId);
@@ -235,6 +256,31 @@ export function start({ roles, build, simulation = false, onStop }: { roles: Rol
       if (accept) saveArtDirection(p.text);
       store.set("visual:proposal", null);
       return changed(), ok;
+    }
+    if (kind === "drafts") {
+      const { id: to, ...draft } = Body.draft.parse(data);
+      const { [to]: _, ...rest } = store.get<Record<string, unknown>>("drafts") ?? {};
+      return store.set("drafts", draft.text || draft.images.length ? { ...rest, [to]: draft } : rest), ok;
+    }
+    if (kind === "pictures" && id === "folder") {
+      const { eventId, src, folder } = Body.folder.parse(data);
+      return await pictures.allow(eventId, src, folder), ok;
+    }
+    if (kind === "pictures" && id === "host") {
+      const { eventId, src } = Body.ref.parse(data);
+      return pictures.allowHost(eventId, src), ok;
+    }
+    if (kind === "pictures" && id === "revoke") return pictures.revoke(Body.what.parse(data).what), ok;
+    if (kind === "reveal" && id === "ref") {
+      const { eventId, src } = Body.ref.parse(data);
+      return await pictures.reveal(eventId, src), ok;
+    }
+    if (kind === "reveal") {
+      const { image, taskId, artifactId } = Body.shown.parse(data);
+      const name = taskId && store.task(taskId)?.artifacts.find((a) => a.id === artifactId)?.name;
+      const path = image ? `${DATA}/images/${image}` : name ? resolve(WORKSPACE, name) : "";
+      if (!path || !existsSync(path)) throw new BadAction("File aslinya udah nggak ada.");
+      return show(path), ok;
     }
     if (kind === "roles" && id === "check") return await checkRoles(), ok;
     if (kind === "project") return store.set("project", Body.project.parse(data).name), changed(), ok;

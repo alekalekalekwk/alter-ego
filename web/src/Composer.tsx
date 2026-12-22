@@ -1,7 +1,8 @@
 import { type ClipboardEvent, type DragEvent, type KeyboardEvent, useEffect, useRef, useState } from "react";
 import { COORDINATOR } from "../../shared.ts";
 import { Icon } from "./icons.tsx";
-import { post, upload } from "./useStudio.ts";
+import { Shown } from "./Lightbox.tsx";
+import { load, post, upload } from "./useStudio.ts";
 import { useApp } from "./ui.tsx";
 
 const MAX = 6;
@@ -9,13 +10,32 @@ interface Draft {
   text: string;
   images: string[];
 }
-/** Draf per obrolan, supaya nggak hilang waktu pindah topik. */
+/** Draf per obrolan. Disimpan di server, karena alamat app ganti tiap dibuka. */
 const drafts = new Map<string, Draft>();
+const unsaved = new Map<string, ReturnType<typeof setTimeout>>();
+
+export const loadDrafts = () => load<Record<string, Draft>>("drafts").then((all) => {
+  for (const [id, d] of Object.entries(all)) if (!drafts.has(id)) drafts.set(id, d);
+}, () => {});
+
+function flush(key: string) {
+  clearTimeout(unsaved.get(key));
+  if (!unsaved.delete(key)) return;
+  const { text, images } = drafts.get(key) ?? { text: "", images: [] };
+  // keepalive: tetap kekirim walau jendelanya lagi ditutup.
+  void fetch("/api/drafts", { method: "POST", keepalive: true, headers: { "content-type": "application/json" }, body: JSON.stringify({ id: key, text: text.slice(0, 20_000), images }) }).catch(() => {});
+}
+function keep(key: string, d: Draft | null) {
+  d ? drafts.set(key, d) : drafts.delete(key);
+  clearTimeout(unsaved.get(key));
+  unsaved.set(key, setTimeout(() => flush(key), 400));
+}
+addEventListener("pagehide", () => [...unsaved.keys()].forEach(flush));
 
 export function quote(threadId: string, text: string) {
   const old = drafts.get(threadId) ?? { text: "", images: [] };
   const lines = text.trim().slice(0, 600).split("\n").map((l) => `> ${l}`).join("\n");
-  drafts.set(threadId, { ...old, text: `${lines}\n\n${old.text}` });
+  keep(threadId, { ...old, text: `${lines}\n\n${old.text}` });
   dispatchEvent(new CustomEvent("duo-draft", { detail: threadId }));
 }
 
@@ -29,7 +49,7 @@ export function Composer({ threadId, focus = false }: { threadId: string | null;
   const box = useRef<HTMLTextAreaElement>(null);
   const setDraft = (fn: (d: Draft) => Draft) => setState((d) => {
     const next = fn(d);
-    drafts.set(key, next);
+    keep(key, next);
     return next;
   });
 
@@ -65,7 +85,8 @@ export function Composer({ threadId, focus = false }: { threadId: string | null;
     setBusy(true);
     await act(async () => {
       const out = await post<{ threadId: string }>("chat/send", { threadId, to, ...draft });
-      drafts.delete(key);
+      keep(key, null);
+      flush(key);
       setState({ text: "", images: [] });
       setTo("auto");
       if (!threadId) open(out.threadId);
@@ -101,7 +122,7 @@ export function Composer({ threadId, focus = false }: { threadId: string | null;
         <div className="thumbs">
           {draft.images.map((name) => (
             <span key={name}>
-              <img src={`/images/${name}`} alt="Gambar yang dilampirin" />
+              <Shown shot={{ src: `/images/${name}`, name, alt: "Gambar yang dilampirin" }} />
               <button type="button" aria-label="Copot gambar" onClick={() => setDraft((d) => ({ ...d, images: d.images.filter((i) => i !== name) }))}><Icon name="close" /></button>
             </span>
           ))}

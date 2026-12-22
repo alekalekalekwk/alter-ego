@@ -8,6 +8,10 @@ export interface RunContext {
   log: Log;
   /** Simpan id percakapan secepatnya, supaya bisa dilanjutin walau gilirannya gagal. */
   remember: (id: string) => void;
+  /** Jawaban yang lagi ditulis, buat ditampilin langsung. */
+  partial?: (text: string) => void;
+  /** Id giliran yang selesai, supaya cabang bisa mulai persis dari situ. */
+  turn?: (session: string, id: string) => void;
   usage: (u: Usage, mode: "add" | "set") => void;
   /** Minta izin owner buat satu aksi. Di obrolan selalu ditolak. */
   act: (req: ActRequest) => Promise<Answer>;
@@ -52,6 +56,8 @@ export interface ChatInput {
   images: string[];
   context: string;
   session: string | null;
+  /** Sesi yang disalin sampai giliran ini, kalau session kosong. */
+  from?: { session: string; turn: string } | null;
 }
 
 export interface ChatAnswer {

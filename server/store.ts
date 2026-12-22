@@ -93,7 +93,12 @@ export class Store {
     return next;
   }
 
+  /** Yang dihapus nggak ikut. */
   threads(): Thread[] {
+    return this.everyThread().filter((t) => !t.deletedAt);
+  }
+
+  everyThread(): Thread[] {
     return this.rows<Thread>("SELECT json FROM threads").sort((a, b) => b.updatedAt - a.updatedAt);
   }
 

@@ -1,12 +1,13 @@
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
-import Markdown from "react-markdown";
 import { COORDINATOR, type Decision, type Thread as Topic, type TimelineEvent } from "../../shared.ts";
 import { Composer, quote } from "./Composer.tsx";
 import { Icon } from "./icons.tsx";
 import { Permit } from "./Permit.tsx";
+import { Shown } from "./Lightbox.tsx";
+import { Rich } from "./Rich.tsx";
 import { Decide, Revise, TaskBlock, TaskLine } from "./Task.tsx";
-import { Action, Person, useApp } from "./ui.tsx";
-import { post, useEvents } from "./useStudio.ts";
+import { Action, Copy, Person, useApp } from "./ui.tsx";
+import { post, useEvents, usePartial } from "./useStudio.ts";
 
 const BUSY = ["done", "cancelled"];
 
@@ -44,9 +45,15 @@ export function Thread({ thread, online }: { thread: Topic; online: boolean }) {
     return () => removeEventListener("duo-revise", fn);
   }, [focus?.id]);
 
+  const here = s.chat?.threadId === thread.id;
+  const writing = usePartial(thread.id, here);
+  /** Cuma pesan terakhir yang bisa dijawab ulang, termasuk kalau jawabannya tadi dihentiin. */
+  const last = events?.findLast((e) => e.kind === "message" && e.lane !== "app")?.id;
+
   const box = useRef<HTMLDivElement>(null);
   const mark = useRef<HTMLDivElement>(null);
   const [below, setBelow] = useState(false);
+  const [away, setAway] = useState(false);
   const pinned = useRef(true);
   const placed = useRef(false);
   const toEnd = () => {
@@ -59,7 +66,8 @@ export function Thread({ thread, online }: { thread: Topic; online: boolean }) {
   };
   useLayoutEffect(() => {
     if (!events) return;
-    if (!placed.current || pinned.current) toEnd();
+    const mine = events.at(-1)?.lane === "lu";
+    if (!placed.current || pinned.current || mine) toEnd();
     else setBelow(true);
     placed.current = true;
   }, [events?.length, stamp]);
@@ -74,6 +82,7 @@ export function Thread({ thread, online }: { thread: Topic; online: boolean }) {
   const onScroll = () => {
     const el = box.current!;
     const goal = decide && mark.current ? Math.min(mark.current.offsetTop - 12, el.scrollHeight - el.clientHeight) : el.scrollHeight - el.clientHeight;
+    setAway(el.scrollHeight - el.clientHeight - el.scrollTop > 300 && Math.abs(goal - el.scrollTop) > 300);
     pinned.current = Math.abs(goal - el.scrollTop) < (decide ? 12 : 90);
     if (pinned.current) setBelow(false);
   };
@@ -91,25 +100,37 @@ export function Thread({ thread, online }: { thread: Topic; online: boolean }) {
               return expanded === t.id ? <TaskBlock key={e.id} task={t} /> : <TaskLine key={e.id} task={t} onOpen={() => setExpanded(t.id)} />;
             }
             const prev = all[i - 1]?.at(-1);
-            return <Entry key={e.id} events={g} same={prev?.lane === e.lane && ["message", "image"].includes(prev.kind)} thread={thread} onBranch={open} />;
+            return <Entry key={e.id} last={e.id === last} events={g} same={prev?.lane === e.lane && ["message", "image"].includes(prev.kind)} thread={thread} onBranch={open} />;
           })}
-          {s.chat?.threadId === thread.id && <div className="thinking"><Person id={s.chat.lane} note={s.chat.lane === COORDINATOR ? "lagi mikir" : "lagi bantu ChatGPT ngejawab"} /></div>}
+          {here && (
+            <div className="thinking">
+              <Person id={s.chat!.lane} note={writing ? "lagi nulis" : s.chat!.lane === COORDINATOR ? "lagi mikir" : "lagi bantu ChatGPT ngejawab"} />
+              {/* Alamat gambar yang baru ketulis separuh nggak usah kelihatan. */}
+              {writing && <div className="body"><Rich text={writing.replace(/!\[[^\]\n]*(\]\([^)\n]*)?$/, "")} /></div>}
+            </div>
+          )}
           <div ref={mark} />
           {focus && <TaskBlock key={focus.id} task={focus} />}
         </article>
       </div>
       <footer>
-        {below && <button type="button" className="newer" onClick={toEnd}>Hasil baru <Icon name="down" /></button>}
+        {(below || away) && <button type="button" className="newer" aria-label="Ke paling bawah" onClick={toEnd}>{below && "Hasil baru"}<Icon name="down" /></button>}
         {permit && (
           <section className="decide permitbar" aria-label="Izin yang nunggu">
             <h2>Ada satu izin yang nunggu</h2>
             <div className="row"><p>{permit.claim?.summary ?? permit.tool}</p><button type="button" className="primary" onClick={() => setClosed(null)}>Lihat izin</button></div>
           </section>
         )}
+        {thread.deletedAt ? (
+          <section className="decide">
+            <h2>Obrolan ini ada di Sampah</h2>
+            <div className="row"><p>Pulihkan dulu kalau mau lanjut ngobrol. Task-nya nggak ikut kehapus.</p><Action className="primary" run={() => post(`threads/${thread.id}`, { deleted: false })}>Pulihkan</Action></div>
+          </section>
+        ) : null}
         {decide && !asking && !permit ? <Decide task={focus} unsure={unsure} onAsk={() => setAsking(true)} /> : (
           <>
-            {decide && <button type="button" className="back" onClick={() => setAsking(false)}>Balik ke keputusan</button>}
-            <Composer key={thread.id} threadId={thread.id} focus={asking} />
+            {decide && !thread.deletedAt && <button type="button" className="back" onClick={() => setAsking(false)}>Balik ke keputusan</button>}
+            {!thread.deletedAt && <Composer key={thread.id} threadId={thread.id} focus={asking} />}
           </>
         )}
       </footer>
@@ -119,8 +140,9 @@ export function Thread({ thread, online }: { thread: Topic; online: boolean }) {
   );
 }
 
-function Entry({ events, same, thread, onBranch }: { events: TimelineEvent[]; same: boolean; thread: Topic; onBranch: (id: string) => void }) {
-  const { s, panel, act } = useApp();
+function Entry({ events, same, last, thread, onBranch }: { events: TimelineEvent[]; same: boolean; last: boolean; thread: Topic; onBranch: (id: string) => void }) {
+  const { s, panel, act, menu } = useApp();
+  const [editing, setEditing] = useState(false);
   const e = events[0]!;
   const name = (id: string) => s.roles.find((r) => r.id === id)?.name ?? id;
   if (e.kind === "tool" || e.kind === "internal") {
@@ -129,7 +151,7 @@ function Entry({ events, same, thread, onBranch }: { events: TimelineEvent[]; sa
     return (
       <details className="behind">
         <summary>{[asked.length && `ChatGPT nanya ${asked.join(" dan ")}`, steps && `${steps} langkah baca`].filter(Boolean).join(", ") || "Di balik layar"}</summary>
-        {events.map((x) => (x.kind === "tool" ? <p key={x.id} className="step">{x.text}</p> : <div key={x.id}><Person id={x.lane} /><Markdown>{x.text}</Markdown></div>))}
+        {events.map((x) => (x.kind === "tool" ? <p key={x.id} className="step">{x.text}</p> : <div key={x.id}><Person id={x.lane} /><Rich text={x.text} id={x.id} /></div>))}
       </details>
     );
   }
@@ -151,20 +173,44 @@ function Entry({ events, same, thread, onBranch }: { events: TimelineEvent[]; sa
   }
   const text = e.kind === "proposal" ? (JSON.parse(e.text) as { request: string }).request : e.text;
   const mine = e.lane === "lu";
+  if (editing) return <Rewrite text={text} onCancel={() => setEditing(false)} onSend={async (t) => onBranch((await post<{ threadId: string }>(`threads/${thread.id}/edit`, { eventId: e.id, text: t })).threadId)} />;
+  const more = [
+    { label: "Jadikan task", run: () => post(`threads/${thread.id}/task`, { eventId: e.id }) },
+    { label: "Kunci keputusan", run: () => post("decisions", { threadId: thread.id, text: text.slice(0, 2000), project: false, source: `Pesan ${mine ? "owner" : name(e.lane)}` }) },
+    { label: "Cabangkan dari sini", run: async () => onBranch((await post<{ threadId: string }>(`threads/${thread.id}/branch`, { eventId: e.id })).threadId) },
+  ];
   return (
     <div className={`entry ${mine ? "mine" : ""} ${same ? "same" : ""}`}>
       {!mine && !same && <Person id={e.lane} />}
       <div className="body">
-        {e.kind === "image" ? <a href={`/images/${text}`} target="_blank" rel="noreferrer"><img src={`/images/${text}`} alt={mine ? "Gambar dari owner" : `Gambar dari ${name(e.lane)}`} /></a> : <Markdown>{text}</Markdown>}
+        {e.kind === "image" ? <Shown shot={{ src: `/images/${text}`, name: text, alt: mine ? "Gambar dari owner" : `Gambar dari ${name(e.lane)}`, reveal: { path: "image", data: { image: text } } }} /> : <Rich text={text} id={e.id} />}
       </div>
       {e.kind !== "image" && (
         <div className="acts">
-          <button type="button" onClick={() => quote(thread.id, text)}>Balas</button>
-          <Action run={() => post(`threads/${thread.id}/task`, { eventId: e.id })}>Jadikan task</Action>
-          <Action run={() => post("decisions", { threadId: thread.id, text: text.slice(0, 2000), project: false, source: `Pesan ${mine ? "owner" : name(e.lane)}` })}>Kunci keputusan</Action>
-          <Action run={async () => onBranch((await post<{ threadId: string }>(`threads/${thread.id}/branch`, { eventId: e.id })).threadId)}>Cabangkan</Action>
+          <Copy icon text={() => text}>Salin pesan</Copy>
+          {mine && e.kind === "message" && <button type="button" aria-label="Ubah pesan" title="Ubah pesan" disabled={!!s.chat} onClick={() => setEditing(true)}><Icon name="edit" /></button>}
+          {last && !s.chat && <Action label="Jawab ulang" run={() => post(`threads/${thread.id}/retry`)}><Icon name="retry" /></Action>}
+          <button type="button" aria-label="Balas" title="Balas" onClick={() => quote(thread.id, text)}><Icon name="reply" /></button>
+          <button type="button" aria-label="Aksi lain" title="Aksi lain" aria-haspopup="menu" onClick={(ev) => {
+            const b = ev.currentTarget.getBoundingClientRect();
+            menu(more, b.left, b.bottom + 4);
+          }}><Icon name="dots" /></button>
         </div>
       )}
+    </div>
+  );
+}
+
+function Rewrite({ text, onCancel, onSend }: { text: string; onCancel: () => void; onSend: (text: string) => Promise<unknown> }) {
+  const [value, setValue] = useState(text);
+  return (
+    <div className="entry mine rewrite">
+      <textarea autoFocus aria-label="Ubah pesan" rows={Math.min(12, Math.max(3, text.split("\n").length + 1))} value={value} onChange={(e) => setValue(e.target.value)} onKeyDown={(e) => e.key === "Escape" && onCancel()} />
+      <div className="row end">
+        <small>Dikirim di cabang baru. Obrolan ini nggak berubah.</small>
+        <button type="button" onClick={onCancel}>Batal</button>
+        <Action className="primary" disabled={!value.trim() || value.trim() === text.trim()} run={() => onSend(value)}>Kirim di cabang</Action>
+      </div>
     </div>
   );
 }

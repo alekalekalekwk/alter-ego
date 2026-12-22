@@ -23,9 +23,19 @@ Cerita aja maunya apa. Default-nya **Auto**: ChatGPT yang mutusin dijawab langsu
 Obrolan cuma bisa baca, dan isinya nggak pernah dianggap izin.
 
 - **Topik:** keputusan yang dikunci dibagi ke obrolan di topik yang sama, dan nggak bocor ke topik lain.
-- **Pesan** bisa dibalas, dijadiin task, dikunci jadi keputusan, atau dicabangin.
+- **Pesan** bisa disalin, dibalas, dijadiin task, dikunci jadi keputusan, atau dicabangin. Ngubah pesan sendiri selalu bikin cabang baru, dan "Jawab ulang" nggak pernah bikin task dua kali.
+- **Kelola obrolan** lewat tombol titik tiga atau klik kanan di sidebar. Yang dihapus pindah ke Sampah dan bisa dipulihin lewat Cari. Task, aset, dan keputusan nggak ikut kehapus.
 - **Lanjutkan chat lama** nyalin chat Codex atau Claude Code yang tersimpan di Mac ini, lengkap dengan ingatannya. Yang asli nggak berubah.
-- **Pintasan:** `⌘N` obrolan baru, `⌘K` cari, `Enter` kirim, `Shift+Enter` baris baru.
+- **Pintasan:** `⌘N` obrolan baru, `⌘K` cari, `⇧⌘S` sidebar, `⌘V` tempel gambar, `Enter` kirim, `Shift+Enter` baris baru, `Esc` tutup.
+
+## Gambar di pesan
+
+AI dan owner bisa nulis `![keterangan](alamat)` dengan path Mac, path relatif dari `workspace/`, `file://`, atau `https://`. Jenisnya PNG, JPG, WebP, dan GIF.
+
+- Halaman app nggak bisa minta file sembarangan. Alamatnya harus ada di pesan, folder aslinya harus udah diizinin owner, dan isi file-nya harus gambar.
+- Izin folder diminta di tempat gambarnya, dan bisa dicabut di panel Konteks. Folder tersembunyi, `Library`, dan folder sistem nggak pernah ditawarin. Jalan pintas ke luar folder ditolak.
+- Gambar dari web baru dimuat setelah situsnya diizinin.
+- Yang udah tampil disalin ke `data/media`, jadi tetap ada walau file aslinya pindah.
 
 ## Alur task
 
@@ -78,7 +88,7 @@ codex mcp login elevencreative
 - `workspace/tasks/<id>/`: catatan task dan paket serah terima.
 - `workspace/assets/<id>/`: model, video, dan audio tiap task.
 - `data/`: riwayat, izin, gambar, dan salinan tiap versi bukti.
-- `server/flow.ts` ngejalanin rencana, `ledger.ts` izin, `evidence.ts` aturan bukti, `memory.ts` konteks, `chat.ts` obrolan, `director.ts` dan `claude.ts` sambungan ke AI.
+- `server/flow.ts` ngejalanin rencana, `ledger.ts` izin, `evidence.ts` aturan bukti, `memory.ts` konteks, `chat.ts` obrolan, `pictures.ts` gambar di pesan, `director.ts` dan `claude.ts` sambungan ke AI.
 - `fixtures/`: AI palsu buat simulasi dan tes.
 - `desktop/`: jendela app Mac dan skrip buat ngerakitnya.
 

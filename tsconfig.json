@@ -5,5 +5,5 @@
     "types": ["node", "vite/client"], "strict": true, "noEmit": true,
     "skipLibCheck": true, "allowImportingTsExtensions": true, "noUncheckedIndexedAccess": true
   },
-  "include": ["fixtures", "server", "web", "shared.ts"]
+  "include": ["fixtures", "server", "web", "shared.ts", "refs.ts"]
 }
