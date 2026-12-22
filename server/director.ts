@@ -1,5 +1,6 @@
 import { execFile } from "node:child_process";
 import { existsSync, mkdirSync } from "node:fs";
+import { homedir } from "node:os";
 import { isDeepStrictEqual, promisify } from "node:util";
 import { type Brief, CAPABILITIES, type ChatLine, type Clip, type OldChat, type Role, type Stage, type Task } from "../shared.ts";
 import type { ChatAnswer, ChatInput, ConsultInput, Coordinator, Job, Outcome, PlanInput, RunContext, Worker } from "./agents.ts";
@@ -12,6 +13,15 @@ import { BadAction } from "./errors.ts";
 import { cleanText, lastAnswers, lastTurns, newestFirst, SHOWN_TURNS, titleOf } from "./history.ts";
 import { imagePath, saveImage } from "./images.ts";
 import { BLENDER_FREE, BLENDER_RUN, ELEVEN_FREE, ELEVEN_PAID, judge } from "./policy.ts";
+
+const PROFILE = "duo";
+/** Program yang boleh dibaca command dari dalam sandbox. Isinya program, bukan data owner. */
+function programs(): string[] {
+  const home = homedir();
+  // Alamat program Codex lewat beberapa symlink, dan semuanya harus kebaca. Login-nya ada di luar folder ini.
+  const codex = [`${home}/.local/bin`, `${home}/.codex/packages`];
+  return [...codex, "/opt/homebrew", "/usr/local", "/Applications/Blender.app", "/Library/Developer"].filter(existsSync);
+}
 
 export interface Tools {
   studio?: boolean;
@@ -96,6 +106,7 @@ const CHAT_SCHEMA = object({
     about: text("Yang dipertentangkan, maksimal 8 kata"), a: { type: "integer", description: "Nomor sumber di Memory proyek" }, a_says: text("Kata sumber a, singkat"),
     b: { type: "integer" }, b_says: text("Kata sumber b, singkat"),
   }, "Fakta yang beneran bertentangan antara dua sumber bernomor di Memory proyek. Beda tanggal atau beda versi yang wajar bukan pertentangan."),
+  control: nullable(object({ action: oneOf("pause", "resume", "stop"), task: text("Id task") })),
   note: nullable(object({ summary: text("Ringkasan obrolan ini sejauh ini, maksimal 180 kata"), open: { ...strings, description: "Pertanyaan yang belum terjawab" } })),
 });
 
@@ -114,6 +125,16 @@ const BRIEF_SCHEMA = object({
     text: text("Kriteria yang bisa dicek, dengan angka kalau ada"),
     evidence: oneOf("file", "visual", "motion", "audio", "runtime", "human"),
     required: { type: "boolean" },
+    verify: { ...nullable(object({
+      type: oneOf("csv", "backup", "run"),
+      file: nullable(text("csv: path relatif dari workspace")),
+      rows: nullable({ type: "integer", description: "csv: jumlah kasus persis" }),
+      key: { ...strings, description: "csv: kolom yang bareng-bareng harus unik" },
+      numeric: { ...strings, description: "csv: kolom yang harus angka valid" },
+      limits: listOf({ column: text(), min: nullable({ type: "number" }), max: nullable({ type: "number" }) }),
+      phase: nullable(object({ column: text(), decimals: { type: "integer" } })),
+      op: nullable(oneOf("python", "luau", "node")),
+    })), description: "Pemeriksaan yang dijalanin app sendiri. Isi kalau kriterianya soal backup, tes yang harus lolos, atau tabel hasil. Selain itu null." },
   }),
   stages: listOf({
     id: text("Huruf kecil, misalnya model"),
@@ -125,6 +146,8 @@ const BRIEF_SCHEMA = object({
     criteria: { ...strings, description: "Id kriteria yang dibuktiin tahap ini" },
     needs: { ...strings, description: "Id tahap yang harus lolos duluan" },
     tools: { type: "array", items: oneOf(...CAPABILITIES) },
+    runs: { type: "array", items: oneOf("python", "luau", "node"), description: "Runtime tes yang wajib ada. Butuh alat run." },
+    packages: { ...strings, description: "Paket Python di luar bawaan yang dibutuhin tesnya" },
   }),
 });
 
@@ -133,7 +156,7 @@ const REVIEW_SCHEMA = object({
   headline: text("Satu kalimat kesimpulan. Sebut yang belum diuji kalau ada."),
   summary: text("Maksimal 3 kalimat, dengan angka penting"),
   checks: listOf({ criterion: text("Id kriteria"), status: oneOf("pass", "fail", "untested", "na"), note: text("Bukti atau alasannya, singkat") }),
-  corrections: listOf({ stage: text("Id tahap"), kind: oneOf("fix", "evidence"), instruction: text("Brief perbaikan yang jelas dan bisa langsung dikerjain") }),
+  corrections: listOf({ stage: text("Id tahap"), kind: oneOf("fix", "evidence", "technical"), instruction: text("Brief perbaikan yang jelas dan bisa langsung dikerjain") }),
   recommendation: object({ label: text("Teks tombol, 1 sampai 3 kata, misalnya Terima desain"), effect: text("Dampaknya buat owner dalam satu kalimat") }),
 });
 
@@ -177,6 +200,7 @@ ${input.text}
 - "task": isi kalau owner mau sesuatu dikerjain. App langsung minta kamu nyusun brief, dan owner yang nyetujuin.
 - "decisions": cuma keputusan yang beneran baru diambil owner di pesan ini. Jangan ngarang.
 - "art_direction": cuma kalau owner minta arah visual proyek disusun atau diubah.
+- "control": cuma kalau owner di pesan ini minta task dijeda, dilanjutin, atau dihentiin. Bilang "gue minta jeda", bukan "udah dijeda": app yang ngonfirmasi sesudah prosesnya beneran berhenti.
 - "conflicts": cuma kalau dua sumber bernomor di Memory proyek beneran beda.
 - "note": cuma kalau app minta ringkasan.
 Yang nggak perlu diisi null atau kosong.`;
@@ -200,6 +224,9 @@ Aturan rencana:
 - Tiap kriteria harus masuk ke minimal satu tahap.
 - Jangan nambah scope di luar permintaan. Kalau peran yang dibutuhin nggak nyambung, tetap masukin dan sebut di risks.
 - Pakai standar teknis app, jangan bikin yang lain: Blender dalam meter dengan 1 stud = 0,28 m, pivot di tengah bawah, hasilnya satu file GLB plus preview PNG. Gerak direkam jadi MP4. Kriteria ukuran ditulis dalam stud.
+- Kasih alat "run" kalau tahapnya perlu ngejalanin script tes, dan isi runs serta packages. Cuma minta yang ada di daftar kemampuan. Jangan nyuruh owner ngejalanin script.
+- Backup dibikin app lewat worker. Jangan minta worker nulis script backup sendiri.
+- Python, Luau offline, Studio Edit, dan Play itu bukti yang beda. Tulis di kriteria mana yang dimaksud.
 - Jangan minta Publish.`;
     return this.turn({
       threadId: task.coordinatorSession, forkFrom: input.chatSession, role: this.coordinator(), instructions: COORDINATOR_ROLE, prompt, schema: BRIEF_SCHEMA,
@@ -214,6 +241,7 @@ Cek hasil aslinya: baca file-nya di folder project, buka gambarnya, dan lihat St
 - "pass" cuma buat kriteria yang buktinya kamu lihat sendiri. Gerak nggak bisa lulus dari screenshot. Audio dan rasa main dinilai owner.
 - Kalau ada yang gagal, tulis corrections ke tahap yang bener: kode ke programmer, mesh, tekstur, dan animasi ke artist, bunyi ke audio, tujuan kabur ke kamu sendiri lewat verdict owner.
 - Kalau cuma kurang bukti dan peran itu bisa ngasih, pakai kind "evidence".
+- Kalau gagalnya karena alat, izin, paket, atau koneksi, pakai kind "technical". Kind "fix" cuma buat hasil yang udah jadi tapi belum sesuai brief, karena itu yang ngabisin jatah revisi.
 - Kalau owner bisa nerima desainnya sambil nahan pemasangan, bilang itu di recommendation.
 - Verdict "pass" kalau tahap ini boleh lanjut, walau ada yang belum diuji.`;
     return this.turn<any>({ threadId: task.coordinatorSession, role: this.coordinator(), instructions: COORDINATOR_ROLE, prompt: full, schema: REVIEW_SCHEMA }, ctx);
@@ -329,30 +357,35 @@ Cek creative_get_flow_run_status sampai selesai. Isi "audio" dengan generation_i
       }
     }
     const { thread } = await this.codex.request("thread/fork", {
-      ...(await this.settings(role, COORDINATOR_ROLE)), threadId: id, excludeTurns: true,
+      ...(await this.settings(role, COORDINATOR_ROLE, { ":minimal": "read", [WORKSPACE]: "read" })), threadId: id, excludeTurns: true,
     });
     return { session: thread.id as string, title: old.title, lines: lastTurns(lastAnswers(lines)) };
   }
 
-  private async settings(role: Pick<Role, "can" | "model">, instructions: string) {
+  private async settings(role: Pick<Role, "can" | "model">, instructions: string, folders: Record<string, unknown>) {
     return {
       cwd: WORKSPACE,
-      sandbox: "read-only",
+      // Profil folder nggak bisa digabung sama setelan "sandbox" lama.
       approvalPolicy: "on-request",
       approvalsReviewer: "user",
       developerInstructions: instructions,
       model: role.model ?? process.env.CODEX_MODEL ?? null,
-      config: await threadConfig(this.codex, use(role.can)),
+      config: {
+        ...(await threadConfig(this.codex, use(role.can))),
+        default_permissions: PROFILE, [`permissions.${PROFILE}.filesystem`]: folders, [`permissions.${PROFILE}.network`]: { enabled: false },
+      },
     };
   }
 
   private async turn<T>(t: Turn, ctx: RunContext): Promise<T> {
-    const settings = await this.settings(t.role, t.instructions);
-    const { thread } = t.threadId
+    const settings = await this.settings(t.role, t.instructions, ctx.sandbox(programs()));
+    const { thread, activePermissionProfile } = t.threadId
       ? await this.codex.request("thread/resume", { ...settings, threadId: t.threadId, excludeTurns: true })
       : t.forkFrom
         ? await this.codex.request("thread/fork", { ...settings, threadId: t.forkFrom, excludeTurns: true, ...(t.forkTurn && { lastTurnId: t.forkTurn }) })
         : await this.codex.request("thread/start", settings);
+    // Kalau batas foldernya nggak kepasang, lebih baik berhenti daripada diam-diam bisa baca semua file.
+    if (activePermissionProfile?.id !== PROFILE) throw new Error("Codex nggak nerapin batas folder Duo Studio, jadi nggak dijalanin. Coba update Codex.");
     const threadId: string = thread.id;
     ctx.remember(threadId);
     ctx.signal.throwIfAborted();
@@ -417,7 +450,16 @@ Cek creative_get_flow_run_status sampai selesai. Isi "audio" dengan generation_i
               final = p.item.text;
             }
             logResult(p.item, ctx);
+            if (p.item.type === "commandExecution") {
+              const said = String(p.item.aggregatedOutput ?? "");
+              ctx.detail?.(p.item.id, said.slice(-4_000));
+              const why = p.item.exitCode ? ctx.explain?.(said) : null;
+              if (why) ctx.log("error", why);
+            }
             t.onItem?.(p.item);
+          }
+          if (method === "turn/plan/updated" && p.plan.length) {
+            ctx.log("progress", JSON.stringify(p.plan.map((x: Json) => ({ text: String(x.step).slice(0, 160), status: { completed: "done", inProgress: "active" }[x.status as string] ?? "todo" }))));
           }
           if (method === "thread/tokenUsage/updated") {
             const { inputTokens: input, outputTokens: output } = p.tokenUsage.last;
@@ -505,8 +547,8 @@ async function emptyBlend(path: string) {
 export const slug = (s: string) => s.toLowerCase().replace(/\.(mp3|wav|ogg)$/, "").replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "").slice(0, 60) || "audio";
 
 function logStart(item: Json, { log }: RunContext) {
-  if (item.type === "mcpToolCall") log("tool", `${item.tool} ${short(item.arguments)}`);
-  if (item.type === "commandExecution") log("tool", item.command.slice(0, 300));
+  if (item.type === "mcpToolCall") log("tool", `${item.tool} ${short(item.arguments)}`, { id: item.id, detail: typeof item.arguments?.code === "string" ? item.arguments.code : undefined });
+  if (item.type === "commandExecution") log("tool", item.command.slice(0, 300), { id: item.id });
   if (item.type === "webSearch") log("tool", `Cari web: ${item.query ?? ""}`);
 }
 

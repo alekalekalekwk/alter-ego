@@ -94,7 +94,7 @@ test("worker dapet keputusan dan ringkasan dari obrolan yang benar", async () =>
   assert.doesNotMatch(s.jobs[1]!.prompt, /Versi B/);
 });
 
-test("satu jawaban di satu waktu, bisa dihentiin, dan gagal nggak ngilangin konteks", async () => {
+test("satu jawaban di satu waktu per obrolan, sisanya antre, bisa dihentiin, dan gagal nggak ngilangin konteks", async () => {
   let mode = "hang";
   const s = setup({
     chat: (_i, ctx) => {
@@ -104,7 +104,9 @@ test("satu jawaban di satu waktu, bisa dihentiin, dan gagal nggak ngilangin kont
     },
   });
   const { threadId, done } = s.chat.send(null, "auto", "halo", []);
-  assert.throws(() => s.chat.send(threadId, "claude", "hai", []), /masih ngejawab/);
+  // Pesan kedua antre, bukan ditolak dan bukan jalan barengan.
+  s.chat.send(threadId, "claude", "hai", []);
+  assert.deepEqual([s.chat.state().chats.length, s.chat.state().waiting[threadId], s.consults.length], [1, 1, 0]);
   s.chat.stop();
   await done;
   assert.equal(lines(s.store, threadId).at(-1), "app:message:Jawaban dihentiin.");

@@ -3,7 +3,7 @@ import { COORDINATOR } from "../../shared.ts";
 import { Icon } from "./icons.tsx";
 import { Shown } from "./Lightbox.tsx";
 import { load, post, upload } from "./useStudio.ts";
-import { useApp } from "./ui.tsx";
+import { tint, useApp } from "./ui.tsx";
 
 const MAX = 6;
 interface Draft {
@@ -78,8 +78,11 @@ export function Composer({ threadId, focus = false }: { threadId: string | null;
     });
     setBusy(false);
   };
-  const here = s.chat?.threadId === threadId && threadId !== null;
-  const ready = !busy && !s.chat && (draft.text.trim() || draft.images.length > 0);
+  const own = s.threads.find((t) => t.id === threadId)?.role;
+  const dest = s.roles.find((r) => r.id === own);
+  const here = threadId !== null && s.chats.some((c) => c.threadId === threadId);
+  const queued = threadId ? (s.waiting[threadId] ?? 0) : 0;
+  const ready = !busy && (draft.text.trim() || draft.images.length > 0);
   const send = async () => {
     if (!ready) return;
     setBusy(true);
@@ -100,7 +103,7 @@ export function Composer({ threadId, focus = false }: { threadId: string | null;
     }
   };
   const word = /(?:^|\s)@([\p{L}\d-]*)$/u.exec(draft.text)?.[1]?.toLowerCase();
-  const matches = word === undefined ? [] : s.roles.filter((r) => r.via && (r.id.startsWith(word) || r.name.toLowerCase().includes(word)));
+  const matches = word === undefined || own ? [] : s.roles.filter((r) => r.via && (r.id.startsWith(word) || r.name.toLowerCase().includes(word)));
   const director = s.roles.find((r) => r.id === COORDINATOR)!;
 
   return (
@@ -128,7 +131,7 @@ export function Composer({ threadId, focus = false }: { threadId: string | null;
           ))}
         </div>
       )}
-      <textarea ref={box} rows={2} autoFocus={focus} aria-label="Pesan" value={draft.text} placeholder={`Cerita ke ${director.name}, tempel gambar, atau sebut @peran`}
+      <textarea ref={box} rows={2} autoFocus={focus} aria-label="Pesan" value={draft.text} placeholder={dest ? `Tulis ke ${dest.name}. Tanya progres, kasih catatan, atau tugas baru` : `Cerita ke ${director.name}, tempel gambar, atau sebut @peran`}
         onChange={(e) => setDraft((d) => ({ ...d, text: e.target.value }))} onKeyDown={onKeyDown}
         onPaste={(e: ClipboardEvent) => {
           if (!e.clipboardData.files.length) return;
@@ -140,14 +143,15 @@ export function Composer({ threadId, focus = false }: { threadId: string | null;
           <input type="file" accept="image/*" multiple aria-label="Lampirkan gambar" onChange={(e) => { void add([...(e.target.files ?? [])]); e.target.value = ""; }} />
           <Icon name="clip" />
         </label>
-        <select aria-label="Penerima" value={to} onChange={(e) => setTo(e.target.value)}>
+        {dest ? <span className="toone" style={tint(dest.color)}><i className="dot" />Ke {dest.name}</span> : <select aria-label="Penerima" value={to} onChange={(e) => setTo(e.target.value)}>
           <option value="auto">Auto</option>
           {s.roles.map((r) => <option key={r.id} value={r.id} disabled={!r.via}>{r.name}{r.via ? "" : " (belum terhubung)"}</option>)}
-        </select>
-        {here ? (
-          <button type="button" className="send" aria-label="Hentikan jawaban" onClick={() => act(() => post("chat/stop"))}><Icon name="stop" /></button>
+        </select>}
+        {here && <small>{queued > 0 ? `${queued} pesan antre` : "Boleh nulis lagi, nanti antre"}</small>}
+        {here && !ready ? (
+          <button type="button" className="send" aria-label="Hentikan jawaban" onClick={() => act(() => post("chat/stop", { threadId }))}><Icon name="stop" /></button>
         ) : (
-          <button type="button" className="send primary" aria-label="Kirim" title={s.chat ? "Nunggu jawaban di obrolan lain" : "Kirim"} disabled={!ready} onClick={() => void send()}><Icon name="up" /></button>
+          <button type="button" className="send primary" aria-label="Kirim" title={here ? "Antre setelah jawaban ini" : "Kirim"} disabled={!ready} onClick={() => void send()}><Icon name="up" /></button>
         )}
       </div>
     </div>

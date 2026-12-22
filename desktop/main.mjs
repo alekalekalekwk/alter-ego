@@ -110,6 +110,16 @@ ipcMain.handle("menu", (e, labels) => {
   });
 });
 
+/** Pemilih folder bawaan macOS. Halaman cuma dapet lokasinya, izinnya tetap dicatat server. */
+ipcMain.handle("folder", async (e, from) => {
+  if (!origin || e.senderFrame?.origin !== origin) return null;
+  const { canceled, filePaths } = await dialog.showOpenDialog(win, {
+    properties: ["openDirectory"], buttonLabel: "Pilih folder", message: "Pilih folder proyek yang mau dibuka buat Duo Studio",
+    ...(typeof from === "string" && from.startsWith("/") && { defaultPath: from.slice(0, 2000) }),
+  });
+  return canceled ? null : filePaths[0];
+});
+
 app.on("before-quit", (e) => {
   if (quitting) return;
   e.preventDefault();
@@ -118,7 +128,7 @@ app.on("before-quit", (e) => {
 
 async function quit() {
   const state = origin ? await fetch(`${origin}/api/state`).then((r) => r.json()).catch(() => null) : null;
-  if (state?.activeTaskId || state?.chat) {
+  if (state?.activeTaskId || state?.chats?.length) {
     const { response } = await dialog.showMessageBox({
       type: "question", message: "AI-nya masih kerja. Tetap keluar?",
       detail: "Task-nya berhenti di tahap ini, dan bisa dilanjutin waktu app dibuka lagi.",

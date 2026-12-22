@@ -27,6 +27,11 @@ const PATHS = {
   na: "M6 12h12",
   pin: "M9 3h6l-1 7 4 4H6l4-4ZM12 14v7",
   bell: "M6 17V11a6 6 0 0 1 12 0v6l2 2H4ZM10 21h4",
+  compass: "M21 12a9 9 0 1 1-18 0 9 9 0 0 1 18 0M15.500 8.500l-2 5-5 2 2-5Z",
+  code: "M8 7l-5 5 5 5M16 7l5 5-5 5M14 4l-4 16",
+  eye: "M2 12q10-13 20 0-10 13-20 0M15 12a3 3 0 1 1-6 0 3 3 0 0 1 6 0",
+  wave: "M3 10v4M7.500 6v12M12 3v18M16.500 7v10M21 10v4",
+  lock: "M5 11h14v10H5ZM8 11V7a4 4 0 0 1 8 0v4",
   box: "M12 3l8 4.500v9L12 21l-8-4.500v-9ZM4 7.500l8 4.500 8-4.500M12 12v9",
 };
 export type IconName = keyof typeof PATHS;

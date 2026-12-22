@@ -15,7 +15,7 @@ export interface Item {
 declare global {
   interface Window {
     /** Cuma ada di app Mac. */
-    duo?: { menu: (labels: string[]) => Promise<number> };
+    duo?: { menu: (labels: string[]) => Promise<number>; folder?: (from?: string) => Promise<string | null> };
   }
 }
 
@@ -24,6 +24,8 @@ interface Shared {
   act: Act;
   open: (threadId: string | null) => void;
   panel: (p: PanelId) => void;
+  /** Buka lembar izin. Tempat munculnya bisa di mana aja, izinnya tetap satu. */
+  permit: (actionId: string) => void;
   view: (items: Shot[], at: number) => void;
   /** Menu di titik ini. "native" pakai menu bawaan macOS kalau lagi di app. */
   menu: (items: Item[], x: number, y: number, native?: boolean) => void;
@@ -32,7 +34,7 @@ interface Shared {
 }
 export const Studio = createContext<Shared>(null!);
 export const useApp = () => useContext(Studio);
-export type PanelId = { kind: "context" } | { kind: "task"; id: string } | null;
+export type PanelId = { kind: "context" } | { kind: "task"; id: string; recover?: boolean } | { kind: "files" | "jobs"; role: string } | { kind: "run"; id: string } | { kind: "coord"; id: string } | null;
 
 export function useRole(id: string): Pick<Role, "id" | "name" | "title" | "color"> & Partial<Role> {
   const { s } = useApp();

@@ -71,8 +71,19 @@ export function useStudio() {
   return { snapshot, online };
 }
 
+export const onEvent = (fn: Listener) => {
+  listeners.add(fn);
+  return () => void listeners.delete(fn);
+};
+/** Ambil riwayat sebelum pesan ini. Balikin berapa yang kebaca. */
+export async function older(threadId: string, before: number) {
+  const more = await load<TimelineEvent[]>(`threads/${threadId}/events?before=${before}`);
+  for (const e of more) for (const fn of listeners) fn(e);
+  return more.length;
+}
+
 /** Isi satu obrolan atau task. Kosong (null) selama belum kebaca. */
-export function useEvents(kind: "threads" | "tasks", id: string | null, online = true) {
+export function useEvents(kind: "threads" | "tasks", id: string | null, online = true, role?: string) {
   const [events, setEvents] = useState<TimelineEvent[] | null>(null);
   const shown = useRef<string | null>(null);
   useEffect(() => {
@@ -83,13 +94,13 @@ export function useEvents(kind: "threads" | "tasks", id: string | null, online =
     const merge = (more: TimelineEvent[]) =>
       live && setEvents((old) => [...new Map([...(old ?? []), ...more].map((e) => [e.id, e])).values()].sort((a, b) => a.id - b.id));
     // Dengerin dulu baru ambil riwayat, biar nggak ada yang lolos di tengah.
-    const listen: Listener = (e) => e.taskId === id && merge([e]);
+    const listen: Listener = (e) => (e.taskId === id || (role && e.meta?.room === role)) && merge([e]);
     listeners.add(listen);
     load<TimelineEvent[]>(`${kind}/${id}/events`).then(merge, () => merge([]));
     return () => {
       live = false;
       listeners.delete(listen);
     };
-  }, [kind, id, online]);
+  }, [kind, id, online, role]);
   return events;
 }

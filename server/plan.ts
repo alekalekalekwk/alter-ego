@@ -41,5 +41,5 @@ export function checkPlan(raw: Brief, roles: Role[]): { brief: Brief; problems: 
 }
 
 export const TOOL_NAMES: Record<Capability, string> = {
-  files: "File project", studio_read: "Baca Roblox Studio", studio_edit: "Ubah Roblox Studio", blender: "Blender", audio: "ElevenLabs",
+  files: "File project", run: "Tes lokal", studio_read: "Baca Roblox Studio", studio_edit: "Ubah Roblox Studio", blender: "Blender", audio: "ElevenLabs",
 };

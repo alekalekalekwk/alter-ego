@@ -4,9 +4,9 @@
  *
  * Ubah `sim.json` di folder data buat nyoba target pindah atau biaya naik waktu izin lagi kebuka.
  */
-import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import type { Brief, Criterion, Role, StagePlan, Task } from "../shared.ts";
+import type { Brief, Criterion, Role, StagePlan, Task, VerifySpec } from "../shared.ts";
 import type { Agents, ChatAnswer, Job, Outcome, RunContext, Worker } from "../server/agents.ts";
 
 const root = process.env.DUO_SIM_DIR ?? mkdtempSync(`${tmpdir()}/duo-simulasi-`);
@@ -16,6 +16,18 @@ process.env.PORT ??= "4318";
 const MONSTER = process.env.DUO_SIM_MONSTER ?? "Monster";
 const PACE = Number(process.env.DUO_SIM_PACE ?? 1);
 const MEDIA = `${import.meta.dirname}/media`;
+/** Folder contoh di luar workspace, buat nyoba izin folder. */
+mkdirSync(`${root}/referensi`, { recursive: true });
+const REFS = `${realpathSync(root)}/referensi`;
+for (let i = 0; i < 50; i++) writeFileSync(`${REFS}/catatan-${i}.md`, `Catatan contoh ${i}\n`);
+/** `lengkap` baru bener di percobaan kedua, supaya brief perbaikannya kepakai. */
+const suite = (full: boolean) => `import csv, os, time
+with open(os.path.join(os.environ["DUO_OUT"], "hasil.csv"), "w", newline="") as f:
+    w = csv.writer(f); w.writerow(["kasus", "error"])
+    for i in range(120):
+        ${full ? "" : "if i == 77: continue\n        "}w.writerow([i, round(0.0003 * i, 5)]); print(f"PROGRESS {i + 1}/120", flush=True); time.sleep(${0.12 * PACE})
+print("selesai")
+`;
 
 const { start } = await import("../server/app.ts");
 const { Roles } = await import("../server/roles.ts");
@@ -31,6 +43,7 @@ const crit = (id: string, evidence: Criterion["evidence"], text: string): Criter
 const stage = (id: string, role: string, title: string, tools: StagePlan["tools"], criteria: string[], more: Partial<StagePlan> = {}): StagePlan => ({
   id, role, title, tools, criteria, kind: "design", instructions: title, deliverables: [], needs: [], ...more,
 });
+const verify = (more: Partial<VerifySpec>): VerifySpec => ({ type: "csv", file: null, rows: null, key: [], numeric: [], limits: [], phase: null, op: null, ...more });
 const base = { scope: [], limits: [], risks: [], visual_direction: "", technical_notes: "", references: [] };
 
 const BRIEFS: Record<string, (t: string) => Brief> = {
@@ -50,6 +63,24 @@ const BRIEFS: Record<string, (t: string) => Brief> = {
     criteria: [crit("durasi", "file", "Di bawah 2 detik"), crit("rasa", "audio", "Kedengeran berat dan tua")],
     stages: [stage("bunyi", "audio", "Generate bunyi pintu", ["audio"], ["durasi", "rasa"])],
   }),
+  audit: () => ({
+    ...base, title: "Audit controller", goal: "Controller lolos 120 kasus uji, lalu preview model buat dicek.", context_summary: "Owner mau tes otomatis dulu sebelum preview.",
+    limits: ["Nggak nyentuh Studio"], references: [REFS],
+    criteria: [
+      { ...crit("tes", "file", "Suite uji selesai tanpa error"), verify: verify({ type: "run", op: "python" }) },
+      { ...crit("data", "file", "120 kasus lengkap, error maksimal 0,05"), verify: verify({ file: "audit/keluar/hasil.csv", rows: 120, key: ["kasus"], numeric: ["error"], limits: [{ column: "error", min: null, max: 0.05 }] }) },
+      { ...crit("backup", "file", "Backup dicek checksum"), verify: verify({ type: "backup" }) },
+      crit("bentuk", "visual", "Siluet model kebaca"),
+    ],
+    stages: [
+      stage("audit", "claude", "Audit controller", ["files", "run"], ["tes", "data", "backup"], { kind: "check", runs: ["python"] }),
+      stage("model", "astra", "Preview model", ["blender"], ["bentuk"], { needs: ["audit"] }),
+    ],
+  }),
+  paket: () => ({
+    ...base, title: "Tes dengan paket hilang", goal: "Nunjukin kendala alat.", context_summary: "Uji pemulihan.", criteria: [crit("tes", "file", "Suite uji jalan")],
+    stages: [stage("paket", "claude", "Jalanin suite", ["files", "run"], ["tes"], { kind: "check", runs: ["python"] })],
+  }),
   gerak: (request) => ({
     ...base, title: `${MONSTER} Rework`, goal: "Gerak balik badan dan recovery setelah Hit, tanpa kaki geser.",
     context_summary: `Versi B yang dipilih: badan bungkuk dan topi lebar. Marker Hit di detik 2,0. ${request.slice(0, 200)}`,
@@ -66,9 +97,9 @@ const BRIEFS: Record<string, (t: string) => Brief> = {
 };
 const topicOf = (text: string) => {
   const t = text.toLowerCase();
-  return /lampu/.test(t) ? "lampu" : /bangku/.test(t) ? "bangku" : /suara|pintu/.test(t) ? "suara" : /kaki|gerak|recovery|animasi/.test(t) ? "gerak" : null;
+  return /audit/.test(t) ? "audit" : /paket/.test(t) ? "paket" : /lampu/.test(t) ? "lampu" : /bangku/.test(t) ? "bangku" : /suara|pintu/.test(t) ? "suara" : /kaki|gerak|recovery|animasi/.test(t) ? "gerak" : null;
 };
-const TOPIC: Record<string, [string, string]> = { lampu: ["Tes lampu kedip", "Lighting"], bangku: ["Bangku dermaga", "Properti"], suara: ["Suara pintu", "Audio"], gerak: ["Rework 2", MONSTER] };
+const TOPIC: Record<string, [string, string]> = { audit: ["Audit controller", "Controller"], paket: ["Tes paket", "Controller"], lampu: ["Tes lampu kedip", "Lighting"], bangku: ["Bangku dermaga", "Properti"], suara: ["Suara pintu", "Audio"], gerak: ["Rework 2", MONSTER] };
 
 /** GLB kecil dari kotak-kotak, ukuran dalam stud. */
 function glb(boxes: [number, number, number, number, number, number][]): Buffer {
@@ -126,6 +157,7 @@ let calls = 0;
 const happened = (what: string) => writeFileSync(`${DATA}/sim-aksi.log`, `${what}\n`, { flag: "a" });
 
 async function build({ task, stage, role }: Job, ctx: RunContext): Promise<Outcome> {
+  ctx.remember(`sim-${stage.id}`);
   const dir = `assets/${task.id}`;
   mkdirSync(`${WORKSPACE}/${dir}`, { recursive: true });
   const act = async (what: string, req: Omit<Parameters<RunContext["act"]>[0], "callId" | "flags">) => {
@@ -141,6 +173,35 @@ async function build({ task, stage, role }: Job, ctx: RunContext): Promise<Outco
   const claim = (summary: string, adds: string[], rollback: string) => ({ summary, adds, changes: [], removes: [], rollback });
   await wait(700, ctx.signal);
   switch (stage.id) {
+    case "audit": {
+      const steps = ["Baca referensi", "Backup kerjaan", "Jalanin 120 kasus", "Tulis laporan"];
+      const at = (n: number) => ctx.log("progress", JSON.stringify(steps.map((text, i) => ({ text, status: i < n ? "done" : i === n ? "active" : "todo" }))));
+      ctx.log("message", stage.attempt > 1 ? "Gua ulang bagian yang kurang: kasus 77 kelewat." : "Gua mulai audit kontrak controller.");
+      at(0);
+      const reads = await Promise.all(Array.from({ length: 50 }, async (_, i) => {
+        const input = { file_path: `${REFS}/catatan-${i}.md` };
+        ctx.log("tool", `Read ${input.file_path}`);
+        return ctx.file("Read", input, true);
+      }));
+      if (reads.some((r) => !r?.ok)) return { report: `Audit belum dibuat. Referensinya nggak bisa dibaca: ${reads.find((r) => !r?.ok)?.note}`, files: [], clips: [] };
+      mkdirSync(`${WORKSPACE}/audit/tes`, { recursive: true });
+      ctx.log("tool", `Write ${WORKSPACE}/audit/tes/suite.py`, { detail: suite(stage.attempt > 1) });
+      writeFileSync(`${WORKSPACE}/audit/tes/suite.py`, suite(stage.attempt > 1));
+      at(1);
+      await ctx.operate!({ op: "backup", paths: ["audit/tes"], label: "Script audit" });
+      at(2);
+      const out = await ctx.operate!({ op: "python", script: "audit/tes/suite.py", output: "audit/keluar" });
+      at(3);
+      if (existsSync(`${WORKSPACE}/audit/keluar/hasil.csv`)) await ctx.operate!({ op: "media", chart: { file: "audit/keluar/hasil.csv", x: "kasus", y: ["error"] }, output: "audit/grafik" });
+      await wait(700, ctx.signal);
+      at(4);
+      return { report: `Suite selesai dijalanin.\n\n${out.slice(0, 600)}`, files: ["audit/tes/suite.py", "audit/keluar/hasil.csv", ...(existsSync(`${WORKSPACE}/audit/grafik/grafik.png`) ? ["audit/grafik/grafik.png"] : [])], clips: [] };
+    }
+    case "paket": {
+      mkdirSync(`${WORKSPACE}/paket`, { recursive: true });
+      writeFileSync(`${WORKSPACE}/paket/suite.py`, "import paket_yang_nggak_ada\n");
+      return { report: await ctx.operate!({ op: "python", script: "paket/suite.py" }), files: [], clips: [] };
+    }
     case "lampu": {
       for (let i = 0; i < 24; i++) ctx.log("tool", `script_read ServerScriptService.Contoh${i}`);
       const no = await act(`edit ${task.id}`, {
@@ -194,6 +255,14 @@ function judge(task: Task, id: string) {
   const recommendation = { label: "Terima", effect: "Hasilnya dicatat." };
   if (/belum di(pasang|buat)/.test(s.report ?? "")) {
     return { verdict: "owner" as const, headline: "Belum ada yang dikerjakan.", summary: s.report ?? "", checks: task.brief!.criteria.map((c) => said(c.id, "untested", "Aksinya nggak dijalankan.")), corrections: [], recommendation };
+  }
+  if (id === "audit") {
+    const ok = s.attempt > 1;
+    return {
+      verdict: ok ? "pass" as const : "revise" as const, headline: ok ? "Datanya lengkap. Lanjut ke preview." : "Satu kasus kelewat.", summary: ok ? "120 kasus ada, dan errornya di bawah batas." : "Kasus 77 nggak ada di hasil, jadi datanya belum bisa dipakai.",
+      checks: ["tes", "data", "backup"].map((c) => said(c, ok || c !== "data" ? "pass" : "fail", ok ? "Cocok sama catatan app" : "Kasus 77 kelewat")),
+      corrections: ok ? [] : [{ stage: "audit", kind: "fix" as const, instruction: "Kasus 77 kelewat. Lengkapin semua 120 kasus, lalu jalanin ulang suite-nya." }], recommendation,
+    };
   }
   if (id === "gerak") {
     return {

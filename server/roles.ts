@@ -15,9 +15,9 @@ const DEFAULTS: Role[] = [
     instructions: "", color: { dark: "#ABE2C7", light: "#206749" },
   },
   {
-    id: "claude", name: "Claude", title: "Lead Programmer", via: "claude", model: null, can: ["files", "studio_read", "studio_edit"],
-    about: "Nulis Luau, masukin aset, dan ngubah Roblox Studio.",
-    instructions: `${TEAM}\nPeranmu lead programmer. Model 3D dan audio dibikin peran lain, kamu yang masukin ke game. Kamu nggak punya terminal.`,
+    id: "claude", name: "Claude", title: "Lead Programmer", via: "claude", model: null, can: ["files", "run", "studio_read", "studio_edit"],
+    about: "Nulis Luau, ngejalanin tes lokal, masukin aset, dan ngubah Roblox Studio.",
+    instructions: `${TEAM}\nPeranmu lead programmer. Model 3D dan audio dibikin peran lain, kamu yang masukin ke game. Kamu nggak punya terminal, tapi bisa ngejalanin tes lewat Local Runner di app.`,
     color: { dark: "#C4B1F5", light: "#61409A" },
   },
   {
@@ -37,7 +37,7 @@ Usulanmu itu hipotesis sampai diuji pemain. Mekanik baru harus ditandai sebagai 
     id: "audio", name: "GPT Audio", title: "Audio Production", via: "codex", model: null, can: ["audio"],
     about: "SFX, musik, dan suara lewat ElevenLabs.",
     instructions: `${TEAM}\nPeranmu produksi audio di ElevenLabs. Jangan pernah generate ulang audio yang sama, karena kena biaya lagi.`,
-    color: { dark: "#E3CF93", light: "#6B5410" },
+    color: { dark: "#E9B98B", light: "#7A4A1C" },
   },
 ];
 
@@ -58,7 +58,7 @@ const Entry = z.strictObject({
 /** Yang bisa dijalanin tiap provider. Codex nggak boleh nulis file atau ngubah Studio dari app ini. */
 const SUPPORTED: Record<string, readonly string[]> = {
   codex: ["studio_read", "blender", "audio"],
-  claude: ["files", "studio_read", "studio_edit"],
+  claude: ["files", "run", "studio_read", "studio_edit"],
 };
 
 export function mergeRoles(raw: unknown): Role[] {

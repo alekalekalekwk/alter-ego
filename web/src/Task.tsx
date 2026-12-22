@@ -1,10 +1,11 @@
 import { useState } from "react";
 import {
-  type Action as Act_, bestReview, type Brief, COORDINATOR, type Criterion, type EvidenceKind, RUNNING, type Stage, STATE_LABEL, tally, type Task,
+  type Action as Act_, bestReview, type Brief, COORDINATOR, type Criterion, type EvidenceKind, MAX_AUTO_REVISIONS, RUNG_LABEL, rungs, type Rung, RUNNING, type Stage, stateLabel, tally, type Task,
 } from "../../shared.ts";
 import { Evidence } from "./Media.tsx";
 import { Diff } from "./Panel.tsx";
 import { Rich } from "./Rich.tsx";
+import { ActivityCard } from "./Team.tsx";
 import { Action, Dialog, List, Mark, Person, useApp } from "./ui.tsx";
 import { post } from "./useStudio.ts";
 
@@ -30,9 +31,10 @@ function outcome(t: Task): { text: string; tone: string } {
 }
 
 export function TaskLine({ task, onOpen }: { task: Task; onOpen: () => void }) {
+  const { s } = useApp();
   return (
     <button type="button" className={`taskline ${task.state}`} onClick={onOpen}>
-      <strong>{task.title}</strong><span>{STATE_LABEL[task.state]}{task.brief && <>, <Tally task={task} /></>}</span>
+      <strong>{task.title}</strong><span>{stateLabel(task, s)}{task.brief && <>, <Tally task={task} /></>}</span>
     </button>
   );
 }
@@ -40,41 +42,31 @@ export function TaskLine({ task, onOpen }: { task: Task; onOpen: () => void }) {
 export function TaskBlock({ task }: { task: Task }) {
   const { s, panel } = useApp();
   const stage = current(task);
-  const n = task.stages.findIndex((x) => x.id === stage?.id) + 1;
   const showBrief = task.state === "brief_ready";
   const showResult = !showBrief && task.reviews.some((r) => !r.stage.includes("/")) && (["result_ready", "held", "done"].includes(task.state));
-  const who = at(task) === "working" && stage ? stage.role : COORDINATOR;
-  const role = s.roles.find((r) => r.id === who);
   const waiting = s.queue.includes(task.id) && s.activeTaskId !== task.id;
-  const active = s.tasks.find((t) => t.id === s.activeTaskId);
   return (
     <section className="task" aria-label={task.title}>
       <div className="crumbs">
-        <span className={`state ${task.state}`}><i className="dot" />{waiting ? "Antre" : STATE_LABEL[task.state]}</span>
+        <span className={`state ${task.state}`}><i className="dot" />{waiting ? "Antre" : stateLabel(task, s)}</span>
         {task.briefVersion > 0 && <span>Brief v{task.briefVersion}</span>}
         {stage && !showBrief && <span>{stage.title}{stage.attempt > 1 ? `, percobaan ${stage.attempt}` : ""}</span>}
         <button type="button" className="link" onClick={() => panel({ kind: "task", id: task.id })}>Detail</button>
       </div>
       <h1>{task.title}</h1>
       {RUNNING.includes(task.state) && (
-        <div className="progress" role="status">
-          <p>
-            {waiting ? (active ? `Nunggu "${active.title}" selesai. Cuma satu tahap yang jalan di satu waktu.` : "Nunggu giliran.")
-              : task.state === "briefing" ? "ChatGPT lagi nyusun brief dan ngebagi tahapnya."
-              : task.state === "reviewing" ? `ChatGPT lagi ngecek hasil ${stage?.title ?? "tahap terakhir"}.`
-              : s.actions.some((a) => a.taskId === task.id && a.status === "pending") ? `${role?.name ?? who} nunggu izin lu buat ${stage?.title}.`
-              : `${role?.name ?? who} lagi ngerjain ${stage?.title}. Tahap ${n} dari ${task.stages.length}.`}
-          </p>
+        <div className="progress">
+          <ActivityCard task={task} />
           {task.stages.length > 1 && <Steps task={task} />}
           <div className="row">
-            <Action run={() => post(`tasks/${task.id}/pause`, { on: !task.pauseNext })}>{task.pauseNext ? "Batal jeda" : "Jeda setelah tahap ini"}</Action>
+            <Action run={() => post(`tasks/${task.id}/pause`, { on: !task.pauseNext })}>{task.pauseNext ? "Batal jeda" : "Jeda dengan aman"}</Action>
             <Action run={() => post(`tasks/${task.id}/stop`)}>Hentikan sekarang</Action>
           </div>
         </div>
       )}
       {showBrief && <BriefView task={task} />}
       {showResult && <Result task={task} />}
-      {task.error && <p className="problem">{task.error}</p>}
+      {task.error && !task.block && <p className="problem">{task.error}</p>}
       {task.state === "held" && task.decision && <Held task={task} />}
     </section>
   );
@@ -176,11 +168,23 @@ function CheckRow({ task, c }: { task: Task; c: Criterion }) {
   return (
     <li>
       <Mark status={status} />
-      <div>{c.text}<small>{mine ? "Dicek owner. " : ""}{k?.note || `Butuh ${PROOF[c.evidence]}.`}</small></div>
+      <div>{c.text}<Rungs task={task} id={c.id} /><small>{mine ? "Dicek owner. " : ""}{k?.note || `Butuh ${PROOF[c.evidence]}.`}</small></div>
       {["result_ready", "held", "done"].includes(task.state) && (mine
         ? <Action className="link" run={say("untested")}>Batalkan</Action>
         : status === "untested" && <span className="mini"><Action className="link" run={say("pass")} label={`${c.text}: gua cek, lulus`}>Gua cek, lulus</Action><Action className="link" run={say("fail")} label={`${c.text}: gagal`}>Gagal</Action></span>)}
     </li>
+  );
+}
+
+/** Lima status bukti yang dihitung sendiri-sendiri, jadi laporan worker nggak keitung sebagai pembuktian. */
+export function Rungs({ task, id }: { task: Task; id: string }) {
+  const has = rungs(task, id);
+  const proof = task.proofs?.[id];
+  return (
+    <>
+      <ul className="rungs">{(Object.keys(RUNG_LABEL) as Rung[]).map((r) => <li key={r} className={has.includes(r) ? "on" : ""}>{RUNG_LABEL[r]}<span className="sr">{has.includes(r) ? ", ya" : ", belum"}</span></li>)}</ul>
+      {proof && <small className={proof.state === "failed" ? "why" : ""}>Cek app: {proof.note}</small>}
+    </>
   );
 }
 
@@ -233,6 +237,7 @@ export function Revise({ task, onClose }: { task: Task; onClose: () => void }) {
 
 /** Satu keputusan berikutnya, nempel di bawah layar. */
 export function Decide({ task, unsure, onAsk }: { task: Task; unsure: Act_[]; onAsk: () => void }) {
+  const { s, panel } = useApp();
   const [revising, setRevising] = useState(false);
   const dialog = revising && <Revise task={task} onClose={() => setRevising(false)} />;
   const ask = <button type="button" className="quiet" onClick={onAsk}>Tanya dulu</button>;
@@ -282,7 +287,7 @@ export function Decide({ task, unsure, onAsk }: { task: Task; unsure: Act_[]; on
         <h2>{title}</h2>
         <div className="row">
           <p>{effect}</p>
-          {ask}{!bare && revise}
+          {ask}{task.round >= MAX_AUTO_REVISIONS && left.length > 0 && <button type="button" onClick={() => panel({ kind: "task", id: task.id, recover: true })}>Usulan pemulihan</button>}{!bare && revise}
           <Action className={bare ? "" : "primary"} run={() => post(`tasks/${task.id}/accept`, { kind: left.length ? "partial" : "full" })}>{cta}</Action>
           {bare && <button type="button" className="primary" onClick={() => setRevising(true)}>Minta revisi</button>}
         </div>
@@ -291,9 +296,25 @@ export function Decide({ task, unsure, onAsk }: { task: Task; unsure: Act_[]; on
     );
   }
   const blocked = task.state === "held";
+  const b = task.block;
+  if (b && blocked) {
+    const stage = task.stages.find((x) => x.id === b.stage);
+    const name = (id: string) => s.roles.find((r) => r.id === id)?.name ?? id;
+    return (
+      <section className="decide" aria-label="Task ketahan">
+        <h2>Ketahan: {b.what}</h2>
+        <div className="row">
+          <p>{b.need} Jatah revisi kreatif nggak kepakai, masih {MAX_AUTO_REVISIONS - task.round} dari {MAX_AUTO_REVISIONS}.</p>
+          {ask}
+          {b.others.map((r) => <Action key={r} run={() => post(`tasks/${task.id}/reassign`, { stage: b.stage, role: r }).then(() => post(`tasks/${task.id}/resume`))}>Pindahin ke {name(r)}</Action>)}
+          <Action className="primary" run={() => post(`tasks/${task.id}/resume`)}>Coba lagi{stage ? ` tahap ${stage.title}` : ""}</Action>
+        </div>
+      </section>
+    );
+  }
   return (
     <section className="decide" aria-label="Lanjutkan task">
-      <h2>{blocked ? "Ada peran yang belum terhubung" : task.state === "failed" ? "Task ini gagal di tengah jalan" : "Task ini berhenti"}</h2>
+      <h2>{blocked ? "Ada peran yang belum terhubung" : task.state === "failed" ? "Task ini gagal di tengah jalan" : task.paused ? "Task ini dijeda" : "Task ini berhenti"}</h2>
       <div className="row">
         <p>{blocked ? "Sambungin dulu, atau ambil paket serah terimanya di Detail." : "Lanjutnya dari tahap yang sama. Aksi yang udah jalan nggak diulang."}</p>
         {ask}

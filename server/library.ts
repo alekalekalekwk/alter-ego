@@ -71,7 +71,7 @@ export class Library {
   private indexedAt: number | null = null;
   private newest = new Map<string, string>();
 
-  constructor(private store: Store, private changed: () => void = () => {}, path = `${DATA}/memory.db`, private configPath = `${DATA}/memory.json`) {
+  constructor(private store: Store, private changed: () => void = () => {}, path = `${DATA}/memory.db`, private configPath = `${DATA}/memory.json`, private open: (path: string) => boolean = () => true) {
     this.db = new DatabaseSync(path);
     this.db.exec(`
       PRAGMA journal_mode = WAL;
@@ -102,6 +102,12 @@ export class Library {
 
   get settings(): MemoryConfig {
     return this.config;
+  }
+
+  /** Folder sumber dari config, dibaca ulang kalau file-nya berubah. */
+  sources(): MemoryConfig["sources"] {
+    this.reloadConfig();
+    return this.config.sources;
   }
 
   private reloadConfig() {
@@ -225,6 +231,13 @@ export class Library {
     for (const { source } of this.db.prepare("SELECT DISTINCT source FROM docs").all() as { source: string }[]) if (!known.has(source)) this.dropWhere("source = ?", source);
     for (const s of this.config.sources) {
       if (only && !only.includes(s.id)) continue;
+      if (!this.open(s.path)) {
+        // Dicabut owner: berhenti dibaca, dan yang udah kesimpan ikut dibuang dari index.
+        this.dropWhere("source = ?", s.id);
+        this.roots.delete(s.id);
+        this.health.set(s.id, { state: "denied", note: "Aksesnya dicabut di Pengaturan, Izin folder." });
+        continue;
+      }
       try {
         const root = await realpath(s.path);
         await readdir(root);

@@ -1,7 +1,9 @@
 import type { Brief, ChatLine, Clip, OldChat, Provider, Review, Role, RoleStatus, Stage, Task, Usage } from "../shared.ts";
 import type { ActRequest, Answer } from "./ledger.ts";
+import type { OpInput } from "./runner.ts";
 
-export type Log = (kind: "message" | "tool" | "image" | "audio", text: string) => void;
+/** `id` nyambungin langkah ke hasilnya, `detail` itu isi teknis yang boleh dibuka owner. */
+export type Log = (kind: "message" | "tool" | "image" | "audio" | "progress" | "error", text: string, more?: { id?: string; detail?: string }) => void;
 
 export interface RunContext {
   signal: AbortSignal;
@@ -15,6 +17,18 @@ export interface RunContext {
   usage: (u: Usage, mode: "add" | "set") => void;
   /** Minta izin owner buat satu aksi. Di obrolan selalu ditolak. */
   act: (req: ActRequest) => Promise<Answer>;
+  /** Tambahin output ke langkah yang udah dicatat. */
+  detail?: (id: string, text: string) => void;
+  /** Cek akses file lewat broker. `wait` berarti boleh nunggu owner. Kosong kalau tool-nya bukan tool file. */
+  file: (tool: string, input: Record<string, unknown>, wait: boolean, id?: string) => Promise<(Answer & { ask?: boolean }) | null>;
+  /** Folder yang kebuka buat peran lewat sandbox Codex. */
+  sandbox: (programs: string[]) => Record<string, unknown>;
+  /** Siapa yang nolak, kalau output command nunjukin akses ditolak. */
+  explain?: (output: string) => string | null;
+  /** Jalanin satu operasi lokal. Cuma ada waktu ngerjain tahap, nggak pernah di obrolan. */
+  operate?: (input: OpInput) => Promise<string>;
+  /** Worker bilang dia ketahan karena alat, bukan karena kerjaannya. */
+  stuck?: (what: string, need: string) => void;
   /** Catat hasil aksi yang udah diizinin. */
   done: (callId: string, ok: boolean, result: string) => void;
 }
@@ -68,6 +82,8 @@ export interface ChatAnswer {
   topic: string | null;
   consult: { role: string; question: string } | null;
   task: { request: string } | null;
+  /** Perintah buat task yang udah ada. App yang ngejalanin dan ngonfirmasi. */
+  control?: { action: "pause" | "resume" | "stop"; task: string } | null;
   decisions: { text: string; project: boolean; replaces?: string | null; reason?: string | null }[];
   art_direction: string | null;
   /** Dua sumber memory yang isinya beda. `a` dan `b` nomor sumbernya. */

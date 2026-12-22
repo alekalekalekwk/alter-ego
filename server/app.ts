@@ -3,12 +3,14 @@ import { type IncomingMessage, type ServerResponse, createServer } from "node:ht
 import type { AddressInfo } from "node:net";
 import { extname, resolve, sep } from "node:path";
 import { z } from "zod";
-import { CATEGORIES, type MemoryDoc, type RoleStatus, type Snapshot, type Thread, type ThreadNote, type TimelineEvent, type VisualProposal } from "../shared.ts";
+import { type AccessLevel, type AccessTerm, CATEGORIES, COORDINATOR, type OpId, type OpPolicy, type MemoryDoc, type RoleStatus, type Snapshot, type Thread, type ThreadNote, type TimelineEvent, type VisualProposal } from "../shared.ts";
+import { Access } from "./access.ts";
 import type { Agents } from "./agents.ts";
 import { ensureArtDirection, oldVersions, readArtDirection, readOldVersion, saveArtDirection } from "./art-direction.ts";
 import { Chat } from "./chat.ts";
 import { DATA, PORT, WEB, WORKSPACE } from "./config.ts";
 import { BadAction } from "./errors.ts";
+import { Backups } from "./backup.ts";
 import { Flow } from "./flow.ts";
 import { isImage, saveUpload } from "./images.ts";
 import { History } from "./import.ts";
@@ -20,7 +22,9 @@ import { writeNotes } from "./memory.ts";
 import { openSource, Pictures, show } from "./pictures.ts";
 import { keyOf, Recall } from "./recall.ts";
 import type { Roles } from "./roles.ts";
+import { Runner } from "./runner.ts";
 import { Store } from "./store.ts";
+import { backfill, roomOf, seen, teamOf } from "./team.ts";
 import { dismiss, propose, proposals } from "./writeback.ts";
 
 const Images = z.array(z.string().refine(isImage)).max(6).default([]);
@@ -42,7 +46,23 @@ const Body = {
   revise: z.object({ note: Note, who: Id.default("auto") }),
   attest: z.object({ criterion: Id, status: z.enum(["pass", "fail", "untested"]), note: Note.default("") }),
   pause: z.object({ on: z.boolean() }),
-  decide: z.object({ hash: Id, allow: z.boolean(), note: z.string().max(5_000).optional() }),
+  decide: z.object({
+    hash: Id, allow: z.boolean(), note: z.string().max(5_000).optional(),
+    folder: z.object({ path: z.string().min(2).max(2_000), term: z.enum(["once", "task", "session", "always"]), everyone: z.boolean().default(false) }).optional(),
+    run: z.enum(["once", "task", "project"]).optional(),
+  }),
+  trust: z.object({
+    path: z.string().min(2).max(2_000), level: z.enum(["read", "create", "write", "ask", "none"] satisfies AccessLevel[]), term: z.enum(["once", "task", "session", "always"] satisfies AccessTerm[]),
+    deep: z.boolean().default(true), roles: z.array(Id).max(30).nullable().default(null), taskId: Id.nullable().default(null),
+  }),
+  policy: z.object({ op: z.enum(["inspect", "checksum", "backup", "python", "luau", "node", "media", "report"] satisfies OpId[]), policy: z.enum(["off", "ask", "task", "project"] satisfies OpPolicy[]) }),
+  choose: z.object({ eventId: z.number().int(), what: z.enum(["note", "scope", "task", "pause", "stop", "resume", "talk"]) }),
+  evidence: z.object({ stage: Id, note: Note }),
+  reassign: z.object({ stage: Id, role: Id }),
+  recover: z.object({ rounds: z.number().int().min(0).max(10), allowRun: z.array(Id).max(20), reason: z.string().trim().min(3).max(500) }),
+  backup: z.object({ paths: z.array(z.string().min(1).max(2_000)).min(1).max(200), label: z.string().max(120).default("Backup dari owner"), big: z.boolean().default(false) }),
+  restore: z.object({ how: z.enum(["copy", "place"]) }),
+  stopChat: z.object({ threadId: Id.optional() }),
   reconcile: z.object({ happened: z.boolean() }),
   decision: z.object({ threadId: Id.nullable(), text: z.string().trim().min(1).max(2_000), project: z.boolean(), source: z.string().max(200), topic: z.string().trim().max(40).nullable().optional(), replaces: Id.nullable().optional(), reason: z.string().max(500).nullable().optional() }),
   doc: z.object({ doc: z.number().int(), on: z.boolean().default(true), threadId: Id.optional() }),
@@ -111,10 +131,18 @@ export function start({ roles, build, simulation = false, onStop }: { roles: Rol
   const store = new Store(`${DATA}/duo.db`);
   store.migrate();
   store.recover();
+  const sources = () => library.sources().map((s) => ({ label: s.label, path: s.path, vault: s.kind === "vault" }));
+  const access: Access = new Access(store, { changed: () => changed(), sources, moved: () => void library.refresh() });
+  const backups = new Backups(store, access, () => changed());
+  const runner = new Runner(store, access, backups, () => changed());
+  runner.recover();
+  // Chat peran yang baru dibuat nggak mulai dengan badge dari riwayat lama.
+  if (backfill(store, roles.all())) for (const r of roles.all()) store.set(`seen:${roomOf(r.id)}`, store.lastEvent());
+  for (const t of store.threads()) if (store.get(`seen:${t.id}`) === undefined) store.set(`seen:${t.id}`, store.lastEvent());
   ensureArtDirection();
   const agents = build();
   const clients = new Set<ServerResponse>();
-  const library = new Library(store, () => changed());
+  const library: Library = new Library(store, () => changed(), undefined, undefined, (path) => access.memoryOk(path));
   const recall = new Recall(store, library);
   const history = new History(agents.workers, library);
   const push = (type: string, data: unknown) => {
@@ -124,12 +152,7 @@ export function start({ roles, build, simulation = false, onStop }: { roles: Rol
   const snapshot = (): Snapshot => ({
     project: store.get<string>("project") ?? "Proyek game",
     simulation,
-    roles: roles.all().map((r) => ({
-      ...r,
-      status: !r.via
-        ? { state: "unavailable", note: "Belum punya konektor.", at: null }
-        : (store.get<RoleStatus>(`role:${r.id}`) ?? { state: "unknown", note: "", at: null }),
-    })),
+    roles: withStatus(),
     roleError: roles.error,
     threads: store.threads(),
     trash: store.everyThread().filter((t) => t.deletedAt),
@@ -140,9 +163,24 @@ export function start({ roles, build, simulation = false, onStop }: { roles: Rol
     decisions: store.decisions(),
     visual: { text: readArtDirection(), proposal: store.get<VisualProposal | null>("visual:proposal") ?? null },
     ...flow.state(),
-    chat: chat.state(),
+    ...chat.state(),
+    main: chat.main(),
+    team: team(),
+    unread: Object.fromEntries(store.threads().map((t) => [t.id, t.role ? store.unread({ room: t.role }, seen(store, t.id)) : store.unread({ thread: t.id }, seen(store, t.id))])),
+    access: access.view(),
+    runner: runner.view(roles.all()),
+    runs: store.runs(undefined, 60).map(({ stdout: _o, stderr: _e, ...r }) => r),
+    backups: store.backups().map(({ files: _f, ...b }) => b),
     memory: { ...library.status(), conflicts: recall.conflicts(), excluded: recall.excluded(), proposals: proposals(store).filter((p) => p.status === "open").length },
   });
+
+  const withStatus = () => roles.all().map((r) => ({
+    ...r,
+    status: !r.via
+      ? { state: "unavailable" as const, note: "Belum punya konektor.", at: null }
+      : (store.get<RoleStatus>(`role:${r.id}`) ?? { state: "unknown" as const, note: "", at: null }),
+  }));
+  const team = () => teamOf(store, withStatus(), { run: flow.state().run, chats: chat.state().chats, queue: flow.state().queue, actions: store.openActions() });
 
   // Banyak perubahan bisa datang barengan. Cukup kirim kondisi terakhirnya.
   let queued = false;
@@ -159,15 +197,17 @@ export function start({ roles, build, simulation = false, onStop }: { roles: Rol
     push("event", e);
     if (e.kind === "message") pictures.capture(e.id, e.text);
   };
-  const ledger = new Ledger(store, { changed, log: (taskId, lane, kind, text) => event(store.addEvent({ taskId, lane, kind, text })) });
-  const flow = new Flow(store, agents, roles, ledger, { changed, event, saved: writeNotes, accepted: (t) => propose(store, library, t) }, recall);
-  const chat = new Chat(store, agents, roles, flow, { changed, event, partial: (p) => push("partial", p) }, recall);
+  const ledger = new Ledger(store, { changed, log: (taskId, lane, kind, text) => event(store.addEvent({ taskId, lane, kind, text })), asked: (a) => flow.asked(a) }, access);
+  const flow: Flow = new Flow(store, agents, roles, ledger, { changed, event, saved: writeNotes, accepted: (t) => propose(store, library, t) }, recall, access, backups, runner);
+  const chat = new Chat(store, agents, roles, flow, { changed, event, partial: (p) => push("partial", p) }, recall, access, () => team());
+  chat.rooms();
   flow.recover(ledger.recover());
   chat.recover();
 
   const patchThread = (id: string, { deleted, ...patch }: Partial<Thread> & { deleted?: boolean }) => {
     const t = store.thread(id);
     if (!t) throw new BadAction("Obrolannya nggak ketemu.");
+    if (t.role) throw new BadAction("Chat peran selalu ada, jadi nggak bisa diubah atau dihapus.");
     store.saveThread({ ...t, ...patch, ...(deleted !== undefined && { deletedAt: deleted ? Date.now() : null }), autoTitle: patch.title || patch.topic !== undefined ? false : t.autoTitle });
   };
   const eventIn = (threadId: string, eventId: number) => {
@@ -255,7 +295,19 @@ export function start({ roles, build, simulation = false, onStop }: { roles: Rol
     const [kind, id, action] = parts;
     if (kind === "state") return snapshot();
     if (kind === "old-chats" && (id === "codex" || id === "claude")) return chat.oldChats(id);
-    if ((kind === "threads" || kind === "tasks") && id && action === "events") return store.events(id);
+    if (kind === "threads" && id && action === "events") {
+      const role = store.thread(id)?.role;
+      return role ? store.room(role, id, 600, Number(query.get("before")) || undefined) : store.events(id);
+    }
+    if (kind === "threads" && id && action === "coordination") return store.coordination(id);
+    if (kind === "tasks" && id && action === "events") return store.events(id);
+    if (kind === "tasks" && id && action === "recovery") return flow.recovery(id);
+    if (kind === "tasks" && id && action === "runs") return store.runs(id, 200);
+    if (kind === "tasks" && id && action === "backups") return store.backups(id);
+    if (kind === "runs" && id) return store.runOf(id);
+    if (kind === "actions" && id) return store.actions().find((a) => a.id === id);
+    if (kind === "backups" && id && action === "preview") return backups.preview(id);
+    if (kind === "access" && id === "log") return store.accessLog(Number(query.get("limit")) || 80);
     if (kind === "tasks" && id && action === "actions") return store.actions(id);
     if (kind === "tasks" && id && action === "handoffs") return handoffs(id);
     if (kind === "visual" && id === "versions") return oldVersions();
@@ -274,12 +326,43 @@ export function start({ roles, build, simulation = false, onStop }: { roles: Rol
       const { threadId, to, text, images } = Body.send.parse(data);
       return { threadId: chat.send(threadId, to, text, images).threadId };
     }
-    if (kind === "chat" && id === "stop") return chat.stop(), ok;
+    if (kind === "chat" && id === "stop") return chat.stop(Body.stopChat.parse(data).threadId), ok;
+    if (kind === "access" && id === "add") return access.add(Body.trust.parse(data)), ok;
+    if (kind === "access" && id === "check") return runner.probe();
+    if (kind === "access" && id && action) {
+      if (action === "change") return access.change(id, Body.trust.omit({ path: true }).partial().parse(data)), ok;
+      if (action === "revoke") return access.revoke(id), ok;
+      if (action === "remove") return access.remove(id), ok;
+      const row = access.view().rows.find((r) => r.id === id);
+      if (!row) throw new BadAction("Folder itu udah nggak ada di daftar.");
+      if (action === "test") return access.probe(row.path);
+      if (action === "show") return show(row.path), ok;
+    }
+    if (kind === "runner" && id === "policy") {
+      const { op, policy } = Body.policy.parse(data);
+      return runner.setPolicy(op, policy), ok;
+    }
+    if (kind === "runner" && id && action === "revoke") return runner.revoke(id), ok;
+    if (kind === "backups" && id) {
+      if (action === "verify") return await backups.verify(id), ok;
+      if (action === "restore") return backups.restore(id, Body.restore.parse(data).how);
+      if (action === "remove") return await backups.remove(id), ok;
+    }
     if (kind === "chat" && id === "adopt") {
       const { from, chatId } = Body.adopt.parse(data);
       return { threadId: await chat.adopt(from, chatId) };
     }
     if (kind === "threads" && id) {
+      if (action === "seen") return store.set(`seen:${id}`, store.lastEvent()), changed(), ok;
+      if (action === "choose") {
+        const { eventId, what } = Body.choose.parse(data);
+        return chat.choose(id, eventId, what), ok;
+      }
+      if (action === "main") {
+        const t = store.thread(id);
+        if (!t || t.role || t.deletedAt) throw new BadAction("Obrolan itu nggak bisa jadi yang utama.");
+        return store.set("main", id), changed(), ok;
+      }
       if (action === "retry") return void chat.retry(id), ok;
       if (action === "edit") {
         const { eventId, text } = Body.edit.parse(data);
@@ -305,13 +388,38 @@ export function start({ roles, build, simulation = false, onStop }: { roles: Rol
       }
       if (action === "pause") return flow.pause(id, Body.pause.parse(data).on), ok;
       if (action === "stop") return flow.stop(id), ok;
+      if (action === "evidence") {
+        const { stage, note } = Body.evidence.parse(data);
+        return flow.evidence(id, stage, note), ok;
+      }
+      if (action === "reassign") {
+        const { stage, role } = Body.reassign.parse(data);
+        return flow.reassign(id, stage, role), ok;
+      }
+      if (action === "recover") {
+        const { rounds, allowRun, reason } = Body.recover.parse(data);
+        return flow.recoverBudget(id, rounds, allowRun, reason), ok;
+      }
+      if (action === "estimate" || action === "backup") {
+        const { paths, label, big } = Body.backup.parse(data);
+        const t = store.task(id);
+        if (!t) throw new BadAction("Task-nya nggak ketemu.");
+        for (const p of paths) {
+          const v = access.check({ role: COORDINATOR, can: [], op: "read", path: resolve(WORKSPACE, p), taskId: id });
+          if (v.verdict !== "allow") throw new BadAction(`${p}: ${v.why}`);
+        }
+        const full = paths.map((p) => resolve(WORKSPACE, p));
+        if (action === "backup") return backups.create(t, "", full, label, { big });
+        const { files, size, free } = await backups.estimate(full);
+        return { files: files.length, size, free };
+      }
       if (action === "cancel") return flow.cancel(id), ok;
       if (action === "resume") return flow.resume(id), ok;
     }
     if (kind === "actions" && id) {
       if (action === "decide") {
-        const { hash, allow, note } = Body.decide.parse(data);
-        await flow.decide(id, hash, allow, note);
+        const { hash, allow, note, folder, run } = Body.decide.parse(data);
+        await flow.decide(id, hash, allow, note, { folder, run });
         return ok;
       }
       if (action === "reconcile") return flow.reconcile(id, Body.reconcile.parse(data).happened), changed(), ok;
@@ -408,6 +516,8 @@ export function start({ roles, build, simulation = false, onStop }: { roles: Rol
     const { port } = server.address() as AddressInfo;
     hosts.add(`localhost:${port}`).add(`127.0.0.1:${port}`);
     library.start();
+    void runner.probe();
+    for (const r of access.rules()) if (r.level !== "none") void access.probe(r.path);
     console.log(`Duo Studio jalan di http://localhost:${port}${simulation ? " (simulasi)" : ""}`);
     process.send?.({ port });
   });

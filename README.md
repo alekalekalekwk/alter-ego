@@ -16,6 +16,15 @@ Buat ngembangin app-nya, `pnpm dev` jalan di http://localhost:4317. App dan `pnp
 
 Codex dan Claude Code harus udah login di Mac ini. Kalau mau pakai Studio, buka dulu place-nya.
 
+## Tim dan chat peran
+
+Tiap peran punya chat permanen di sidebar, di bagian **Tim produksi**. ChatGPT tetap chat utama: isinya obrolan, brief, kartu aktivitas, dan laporan akhir. Langkah teknis, tes, izin, dan brief perbaikan ada di chat peran yang ngerjain.
+
+- **Status** (Working, Queued, Reviewing, Waiting for approval, Blocked, Offline) dihitung dari proses yang beneran hidup, bukan dari status task.
+- **Nanya progres** di chat peran dijawab app dari catatannya, tanpa manggil model dan tanpa ganggu worker.
+- **Ngasih arahan** waktu worker sibuk munculin pilihan: catatan, ubah scope, task baru, atau cuma ngobrol. Produksi tetap satu tahap di satu waktu.
+- **Riwayat koordinasi** nampilin pesan antarperan beserta status sampainya.
+
 ## Obrolan
 
 Cerita aja maunya apa. Default-nya **Auto**: ChatGPT yang mutusin dijawab langsung, nanya peran lain dulu, atau dijadiin task. Kalau mau ngomong langsung ke peran lain, pakai `@claude` atau dropdown di kotak pesan. Obrolan antarperan dilipat, dan bisa dibuka.
@@ -69,11 +78,17 @@ Contoh `data/memory.json`:
 4. Tiap hasil balik ke ChatGPT buat direview. Kalau kurang, dia nulis brief perbaikan. Maksimal dua putaran otomatis per versi brief.
 5. **Lu terima, minta revisi, atau terima desainnya aja** sambil nahan pemasangan.
 
+Sebelum tahap mulai, app nyoba dulu kemampuan yang dibutuhin. Kalau alatnya kurang, task ditahan dengan alasannya, dan jatah revisi nggak kepotong: revisi kreatif, kendala teknis, dan permintaan bukti dihitung terpisah. Task bisa dijeda, dilanjutin dari checkpoint, atau dipindahin ke peran lain. **Usulan pemulihan** nunjukin jatah mana yang habis gara-gara alat, dan baru berlaku setelah disetujui.
+
 Kriteria cuma bisa lulus kalau app megang bukti yang cocok. Gerak butuh video, perilaku Play butuh aksi Play yang tercatat, bunyi dan rasa main dinilai lu. Selain itu statusnya "belum diuji".
 
 ## Izin
 
 Satu izin cuma buat satu aksi: ngubah Studio, script Blender, generate audio, upload, Play, atau Save. App baca sendiri targetnya, lalu ngecek ulang target, isi script, dan biaya tepat sebelum jalan. Kalau ada yang berubah, izinnya hangus. Publish nggak ada di app.
+
+**Folder terpercaya** diatur sekali di **Izin dan akses**: tingkat izin, lama berlaku, dan peran mana yang boleh. Banyak file di satu folder cukup satu permintaan. Tiap baca dan tulis dicek ulang lokasinya, jadi symlink ke luar, file kunci, dan folder sistem tetap ditolak. Vault selalu cuma dibaca. Peran Codex dikurung lewat profil sandbox Codex dengan daftar folder yang sama.
+
+**Eksekusi lokal** ngejalanin tes Python, Luau, dan Node lewat `sandbox-exec`: tanpa shell, tanpa jaringan, cuma baca folder yang dibuka, dan cuma nulis ke folder hasilnya. Izinnya nempel ke isi script, jadi script yang berubah minta izin lagi. Backup, checksum, cek CSV/JSON/ZIP, grafik, dan laporan dikerjain kode app sendiri. Luau butuh program `luau` atau `lune` yang dipasang sendiri.
 
 Setiap aksi dicatat ke disk. Kalau app mati di tengah aksi, task-nya ditahan sampai lu ngecek hasilnya, dan aksinya nggak diulang sendiri. Upload dan generate yang persis sama ditolak.
 
@@ -82,7 +97,7 @@ Setiap aksi dicatat ke disk. Kalau app mati di tengah aksi, task-nya ditahan sam
 | Peran | Lewat | Alat |
 |---|---|---|
 | ChatGPT, Art Director | Codex | Baca aja, termasuk Studio |
-| Claude, Lead Programmer | Claude | File di `workspace/`, Studio |
+| Claude, Lead Programmer | Claude | File, tes lokal, Studio |
 | Astra, 3D Artist | Codex | Blender |
 | Lead Horror Designer | Codex | Baca aja, termasuk Studio |
 | GPT Audio | Codex | ElevenLabs |
@@ -112,7 +127,7 @@ codex mcp login elevencreative
 - `workspace/tasks/<id>/`: catatan task dan paket serah terima.
 - `workspace/assets/<id>/`: model, video, dan audio tiap task.
 - `data/`: riwayat, izin, gambar, dan salinan tiap versi bukti.
-- `server/flow.ts` ngejalanin rencana, `ledger.ts` izin, `evidence.ts` aturan bukti, `memory.ts` serah terima, `library.ts` index catatan, `recall.ts` pemilihan konteks, `chat.ts` obrolan, `pictures.ts` gambar di pesan, `director.ts` dan `claude.ts` sambungan ke AI.
+- `server/flow.ts` ngejalanin rencana, `ledger.ts` izin, `evidence.ts` aturan bukti, `memory.ts` serah terima, `library.ts` index catatan, `recall.ts` pemilihan konteks, `chat.ts` obrolan, `pictures.ts` gambar di pesan, `team.ts` status dan chat peran, `access.ts` izin folder, `runner.ts` dan `sandbox.ts` eksekusi lokal, `backup.ts`, `verify.ts` cek bukti, `preflight.ts` cek kemampuan, `recovery.ts` usulan pemulihan, `director.ts` dan `claude.ts` sambungan ke AI.
 - `fixtures/`: AI palsu buat simulasi dan tes.
 - `desktop/`: jendela app Mac dan skrip buat ngerakitnya.
 

@@ -17,11 +17,12 @@ export function byDate(threads: Topic[], now = new Date()): [string, Topic[]][] 
 }
 
 export function useThreadMenu(edit: (e: Edit) => void) {
-  const { notice, act } = useApp();
+  const { s, notice, act } = useApp();
   const patch = (id: string, p: object) => act(() => post(`threads/${id}`, p));
   return (t: Topic): Item[] => [
     { label: "Ganti nama", run: async () => edit({ kind: "rename", id: t.id }) },
     { label: t.pinned ? "Lepas sematan" : "Sematkan", run: () => post(`threads/${t.id}`, { pinned: !t.pinned }) },
+    ...(t.id === s.main ? [] : [{ label: "Jadikan chat utama ChatGPT", run: async () => (await post(`threads/${t.id}/main`), notice(`"${t.title}" sekarang jadi chat utama.`)) }]),
     { label: "Pindah ke topik", run: async () => edit({ kind: "move", id: t.id }) },
     { label: t.archived ? "Pulihkan dari arsip" : "Arsipkan", run: async () => {
       await post(`threads/${t.id}`, { archived: !t.archived });
@@ -34,11 +35,11 @@ export function useThreadMenu(edit: (e: Edit) => void) {
 export function Topics({ selected, edit }: { selected: string | null; edit: (e: Edit) => void }) {
   const { s, open, menu } = useApp();
   const items = useThreadMenu(edit);
-  const shown = s.threads.filter((t) => !t.archived);
+  const shown = s.threads.filter((t) => !t.archived && !t.role);
   const row = (t: Topic) => {
     const tasks = s.tasks.filter((x) => x.threadId === t.id);
     const wait = tasks.some((x) => WAITING.includes(x.state)) || s.actions.some((a) => a.threadId === t.id);
-    const run = s.chat?.threadId === t.id || tasks.some((x) => RUNNING.includes(x.state));
+    const run = s.chats.some((c) => c.threadId === t.id) || tasks.some((x) => RUNNING.includes(x.state));
     const more = (e: MouseEvent<HTMLButtonElement>) => {
       const b = e.currentTarget.getBoundingClientRect();
       menu(items(t), b.left, b.bottom + 4);
@@ -46,7 +47,7 @@ export function Topics({ selected, edit }: { selected: string | null; edit: (e: 
     return (
       <li key={t.id} onContextMenu={(e) => { e.preventDefault(); menu(items(t), e.clientX, e.clientY, true); }}>
         <button type="button" title={t.title} aria-current={t.id === selected || undefined} onClick={() => open(t.id)}>
-          <span>{t.title}</span>{wait ? <i className="dot wait" aria-label="Butuh keputusan" /> : run ? <i className="dot run" aria-label="Lagi jalan" /> : null}
+          <span>{t.title}</span>{wait ? <i className="dot wait" aria-label="Butuh keputusan" /> : run ? <i className="dot run" aria-label="Lagi jalan" /> : s.unread[t.id] ? <em>{s.unread[t.id]}</em> : null}
         </button>
         <button type="button" className="more" aria-label={`Menu ${t.title}`} aria-haspopup="menu" onClick={more}><Icon name="dots" /></button>
       </li>
@@ -69,7 +70,7 @@ export function Topics({ selected, edit }: { selected: string | null; edit: (e: 
 }
 
 const busyIn = (s: Snapshot, id: string) => [
-  ...(s.chat?.threadId === id ? ["AI masih ngejawab di obrolan ini. Jawabannya tetap diselesaiin."] : []),
+  ...(s.chats.some((c) => c.threadId === id) ? ["AI masih ngejawab di obrolan ini. Jawabannya tetap diselesaiin."] : []),
   ...s.tasks.filter((t) => t.threadId === id && RUNNING.includes(t.state)).map((t) => `Task "${t.title}" masih jalan dan nggak ikut berhenti. Kalau butuh keputusan, tetap muncul di "Butuh keputusan".`),
   ...s.tasks.filter((t) => t.threadId === id && WAITING.includes(t.state)).map((t) => `Task "${t.title}" masih nunggu keputusan lu, dan tetap ada di "Butuh keputusan".`),
 ];

@@ -336,7 +336,7 @@ function Import() {
 export function UsedMemory({ threadId, stamp }: { threadId: string; stamp: number }) {
   const { s, open, panel } = useApp();
   const [n, bump] = useState(0);
-  const data = useData<{ packs: ContextPack[]; pins: MemoryDoc[]; note: ThreadNote | null }>(`memory/context?thread=${threadId}`, `${stamp}${s.memory.indexedAt}${s.memory.excluded.length}${n}${s.chat?.lane}`);
+  const data = useData<{ packs: ContextPack[]; pins: MemoryDoc[]; note: ThreadNote | null }>(`memory/context?thread=${threadId}`, `${stamp}${s.memory.indexedAt}${s.memory.excluded.length}${n}${s.chats.map((c) => c.lane)}`);
   const pin = (doc: number, on: boolean) => async () => (await post("memory/pin", { doc, on, threadId }), bump(n + 1));
   const latest = [...new Map([...(data?.packs ?? [])].reverse().map((p) => [p.role, p])).values()].sort((a, b) => b.at - a.at);
   const pinned = new Set(data?.pins.map((p) => p.id));

@@ -1,11 +1,13 @@
-import { mkdirSync } from "node:fs";
-import { homedir } from "node:os";
+import { mkdirSync, mkdtempSync } from "node:fs";
+import { homedir, tmpdir } from "node:os";
 import { resolve } from "node:path";
 
 export const ROOT = resolve(import.meta.dirname, "..");
 /** Folder game yang dibaca dan ditulis AI. */
-export const WORKSPACE = resolve(process.env.DUO_WORKSPACE ?? `${ROOT}/workspace`);
-export const DATA = resolve(process.env.DUO_DATA ?? `${ROOT}/data`);
+/** Tes nggak pernah boleh nyentuh data asli, walau lupa ngasih foldernya. */
+const home = process.env.NODE_TEST_CONTEXT ? mkdtempSync(`${tmpdir()}/duo-tes-`) : ROOT;
+export const WORKSPACE = resolve(process.env.DUO_WORKSPACE || `${home}/workspace`);
+export const DATA = resolve(process.env.DUO_DATA || `${home}/data`);
 /** 0 artinya pilih port kosong sendiri. Dipakai app desktop. */
 export const PORT = Number(process.env.PORT ?? 4317);
 export const WEB = process.env.DUO_WEB ?? `${ROOT}/web/dist`;

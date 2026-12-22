@@ -1,9 +1,11 @@
 import { randomUUID } from "node:crypto";
 import { DatabaseSync } from "node:sqlite";
-import { type Action, type Decision, interrupted, LEGACY_CHAT, RUNNING, type Task, type Thread, type TimelineEvent } from "../shared.ts";
+import { type Action, type Decision, interrupted, LEGACY_CHAT, RUNNING, type Task, type Thread, type AccessEntry, ALERT_MAIN, ALERT_ROOM, COORDINATION, type Backup, type EventMeta, type RunRecord, type TimelineEvent } from "../shared.ts";
 import { upgradeTask } from "./upgrade.ts";
 
-const EVENT = "SELECT id, task_id AS taskId, lane, kind, text, at FROM events";
+const EVENT = "SELECT e.id, e.task_id AS taskId, e.lane, e.kind, e.text, e.at, m.json AS meta FROM events e LEFT JOIN event_meta m ON m.event_id = e.id";
+const list = (types: string[]) => types.map((t) => `'${t}'`).join(", ");
+const read = (rows: unknown[]) => (rows as (Omit<TimelineEvent, "meta"> & { meta: string | null })[]).map(({ meta, ...e }): TimelineEvent => (meta ? { ...e, meta: JSON.parse(meta) } : { ...e }));
 
 export class Store {
   private db: DatabaseSync;
@@ -23,12 +25,20 @@ export class Store {
       CREATE TABLE IF NOT EXISTS decisions (id TEXT PRIMARY KEY, json TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS actions (id TEXT PRIMARY KEY, task_id TEXT NOT NULL, status TEXT NOT NULL, hash TEXT NOT NULL, json TEXT NOT NULL);
       CREATE INDEX IF NOT EXISTS actions_task ON actions (task_id);
+      CREATE TABLE IF NOT EXISTS event_meta (event_id INTEGER PRIMARY KEY, room TEXT, thread TEXT, type TEXT NOT NULL, json TEXT NOT NULL);
+      CREATE INDEX IF NOT EXISTS meta_room ON event_meta (room, event_id);
+      CREATE INDEX IF NOT EXISTS meta_thread ON event_meta (thread, event_id);
+      CREATE TABLE IF NOT EXISTS runs (id TEXT PRIMARY KEY, task_id TEXT NOT NULL, at INTEGER NOT NULL, json TEXT NOT NULL);
+      CREATE INDEX IF NOT EXISTS runs_task ON runs (task_id, at);
+      CREATE TABLE IF NOT EXISTS backups (id TEXT PRIMARY KEY, task_id TEXT NOT NULL, at INTEGER NOT NULL, json TEXT NOT NULL);
+      CREATE TABLE IF NOT EXISTS access_log (id INTEGER PRIMARY KEY AUTOINCREMENT, at INTEGER NOT NULL, role TEXT NOT NULL, task_id TEXT, op TEXT NOT NULL,
+        path TEXT NOT NULL, verdict TEXT NOT NULL, by TEXT NOT NULL, note TEXT NOT NULL);
     `);
   }
 
   /** Pindahin data versi lama ke bentuk baru. Cuma nambah, nggak ada yang dihapus. */
   migrate() {
-    const events = (id: string) => this.db.prepare(`${EVENT} WHERE task_id = ? ORDER BY id`).all(id) as unknown as TimelineEvent[];
+    const events = (id: string) => this.events(id);
     if (!this.thread(LEGACY_CHAT) && events(LEGACY_CHAT).length) {
       const all = events(LEGACY_CHAT);
       this.saveThread({ ...blank(LEGACY_CHAT, "Obrolan sebelum redesign"), autoTitle: false, createdAt: all[0]!.at, updatedAt: all.at(-1)!.at });
@@ -70,7 +80,7 @@ export class Store {
   }
 
   event(id: number): TimelineEvent | undefined {
-    return this.db.prepare(`${EVENT} WHERE id = ?`).get(id) as unknown as TimelineEvent | undefined;
+    return read(this.db.prepare(`${EVENT} WHERE e.id = ?`).all(id))[0];
   }
 
   private rows<T>(sql: string, ...args: string[]): T[] {
@@ -153,23 +163,107 @@ export class Store {
     return changes ? next : null;
   }
 
-  addEvent(e: Omit<TimelineEvent, "id" | "at">, at = Date.now()): TimelineEvent {
+  addEvent({ meta, ...e }: Omit<TimelineEvent, "id" | "at">, at = Date.now()): TimelineEvent {
     const { lastInsertRowid } = this.db
       .prepare("INSERT INTO events (task_id, lane, kind, text, at) VALUES (?, ?, ?, ?, ?)")
       .run(e.taskId, e.lane, e.kind, e.text, at);
-    return { ...e, at, id: Number(lastInsertRowid) };
+    const id = Number(lastInsertRowid);
+    if (meta) this.setMeta(id, meta);
+    return { ...e, at, id, ...(meta && { meta }) };
+  }
+
+  setMeta(id: number, meta: EventMeta) {
+    this.db.prepare("INSERT INTO event_meta VALUES (?, ?, ?, ?, ?) ON CONFLICT (event_id) DO UPDATE SET room = excluded.room, thread = excluded.thread, type = excluded.type, json = excluded.json")
+      .run(id, meta.room, meta.threadId, meta.type, JSON.stringify(meta));
+  }
+
+  patchMeta(id: number, patch: Partial<EventMeta>): TimelineEvent | undefined {
+    const e = this.event(id);
+    if (!e?.meta) return;
+    this.setMeta(id, { ...e.meta, ...patch });
+    return this.event(id);
+  }
+
+  /** Chat satu peran: obrolannya sendiri ditambah kerjaannya di semua task. Yang terbaru, urut dari lama. */
+  room(role: string, threadId: string, limit = 600, before = Number.MAX_SAFE_INTEGER): TimelineEvent[] {
+    return read(this.db.prepare(`${EVENT} WHERE (e.task_id = ? OR m.room = ?) AND e.id < ? ORDER BY e.id DESC LIMIT ?`).all(threadId, role, before, limit)).reverse();
+  }
+
+  /** Pesan antar-AI yang berasal dari satu obrolan, tanpa langkah teknisnya. */
+  coordination(threadId: string): TimelineEvent[] {
+    return read(this.db.prepare(`${EVENT} WHERE m.thread = ? AND m.type IN (${list(COORDINATION)}) ORDER BY e.id DESC LIMIT 400`).all(threadId)).reverse();
+  }
+
+  /** Kabar tim setelah event ini, buat disampaiin ke koordinator. */
+  news(after: number): TimelineEvent[] {
+    return read(this.db.prepare(`${EVENT} WHERE e.id > ? AND m.type IN ('result', 'blocked', 'note', 'scope') ORDER BY e.id DESC LIMIT 12`).all(after)).reverse();
+  }
+
+  /** Jumlah pesan penting yang belum dibaca. */
+  unread(where: { room: string } | { thread: string }, after: number): number {
+    const [column, value, types] = "room" in where ? ["room", where.room, ALERT_ROOM] : ["thread", where.thread, ALERT_MAIN];
+    return Number(this.db.prepare(`SELECT COUNT(*) AS n FROM event_meta WHERE ${column} = ? AND event_id > ? AND type IN (${list(types as string[])})`).get(value as string, after)!.n);
+  }
+
+  lastEvent(): number {
+    return Number(this.db.prepare("SELECT COALESCE(MAX(id), 0) AS n FROM events").get()!.n);
+  }
+
+  saveRun(r: RunRecord): RunRecord {
+    this.db.prepare("INSERT INTO runs VALUES (?, ?, ?, ?) ON CONFLICT (id) DO UPDATE SET json = excluded.json").run(r.id, r.taskId, r.startedAt, JSON.stringify(r));
+    return r;
+  }
+
+  runs(taskId?: string, limit = 60): RunRecord[] {
+    const rows = taskId ? this.db.prepare("SELECT json FROM runs WHERE task_id = ? ORDER BY at DESC, rowid DESC LIMIT ?").all(taskId, limit) : this.db.prepare("SELECT json FROM runs ORDER BY at DESC, rowid DESC LIMIT ?").all(limit);
+    return (rows as { json: string }[]).map((r) => JSON.parse(r.json));
+  }
+
+  runOf(id: string): RunRecord | undefined {
+    const row = this.db.prepare("SELECT json FROM runs WHERE id = ?").get(id) as { json: string } | undefined;
+    return row && JSON.parse(row.json);
+  }
+
+  saveBackup(b: Backup): Backup {
+    this.db.prepare("INSERT INTO backups VALUES (?, ?, ?, ?) ON CONFLICT (id) DO UPDATE SET json = excluded.json").run(b.id, b.taskId, b.at, JSON.stringify(b));
+    return b;
+  }
+
+  backups(taskId?: string): Backup[] {
+    const rows = taskId ? this.db.prepare("SELECT json FROM backups WHERE task_id = ? ORDER BY at DESC").all(taskId) : this.db.prepare("SELECT json FROM backups ORDER BY at DESC").all();
+    return (rows as { json: string }[]).map((r) => JSON.parse(r.json));
+  }
+
+  dropBackup(id: string) {
+    this.db.prepare("DELETE FROM backups WHERE id = ?").run(id);
+  }
+
+  /** File yang pernah ditulis worker di task ini. */
+  written(taskId: string): string[] {
+    return (this.db.prepare("SELECT DISTINCT path FROM access_log WHERE task_id = ? AND op = 'write' AND verdict = 'allow'").all(taskId) as { path: string }[]).map((r) => r.path);
+  }
+
+  /** Jejak izin. Cuma path dan keputusannya, isi file nggak pernah dicatat. */
+  addAccess(e: Omit<AccessEntry, "id" | "at">) {
+    const { lastInsertRowid } = this.db.prepare("INSERT INTO access_log (at, role, task_id, op, path, verdict, by, note) VALUES (?, ?, ?, ?, ?, ?, ?, ?)")
+      .run(Date.now(), e.role, e.taskId, e.op, e.path, e.verdict, e.by, e.note.slice(0, 400));
+    if (Number(lastInsertRowid) % 500 === 0) this.db.prepare("DELETE FROM access_log WHERE id < ?").run(Number(lastInsertRowid) - 5_000);
+  }
+
+  accessLog(limit = 80): AccessEntry[] {
+    return this.db.prepare("SELECT id, at, role, task_id AS taskId, op, path, verdict, by, note FROM access_log ORDER BY id DESC LIMIT ?").all(limit) as unknown as AccessEntry[];
   }
 
   events(taskId: string): TimelineEvent[] {
-    return this.db.prepare(`${EVENT} WHERE task_id = ? ORDER BY id`).all(taskId) as unknown as TimelineEvent[];
+    return read(this.db.prepare(`${EVENT} WHERE e.task_id = ? ORDER BY e.id`).all(taskId));
   }
 
   /** Cari di isi pesan. Tanda % dan _ dianggap huruf biasa. */
   search(words: string): TimelineEvent[] {
     const like = `%${words.replace(/[\\%_]/g, (c) => `\\${c}`)}%`;
-    return this.db
-      .prepare(`${EVENT} WHERE kind IN ('message', 'internal') AND text LIKE ? ESCAPE '\\' ORDER BY id DESC LIMIT 60`)
-      .all(like) as unknown as TimelineEvent[];
+    return read(this.db
+      .prepare(`${EVENT} WHERE e.kind IN ('message', 'internal') AND e.text LIKE ? ESCAPE '\\' ORDER BY e.id DESC LIMIT 60`)
+      .all(like));
   }
 }
 

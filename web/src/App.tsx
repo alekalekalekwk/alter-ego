@@ -1,22 +1,28 @@
 import { useCallback, useEffect, useState } from "react";
 import type { Thread as Topic } from "../../shared.ts";
+import { Permissions } from "./Access.tsx";
 import { Composer, loadDrafts } from "./Composer.tsx";
 import { Icon } from "./icons.tsx";
 import { Lightbox, type Shot } from "./Lightbox.tsx";
 import { Memory } from "./Memory.tsx";
-import { ContextPanel, TaskPanel } from "./Panel.tsx";
+import { ContextPanel, CoordPanel, FilesPanel, JobsPanel, RunPanel, TaskPanel } from "./Panel.tsx";
+import { Permit } from "./Permit.tsx";
 import { Search, type Source } from "./Search.tsx";
 import { type Edit, EditDialog, Topics, useThreadMenu } from "./Sidebar.tsx";
 import { Thread } from "./Thread.tsx";
 import { type Act, Dialog, type Item, Menu, type PanelId, Studio, useApp, useWidth } from "./ui.tsx";
 import { needs, useAlerts } from "./useAlerts.ts";
+import { TeamList } from "./Team.tsx";
 import { useStudio } from "./useStudio.ts";
 
-const hash = () => location.hash.slice(1) || null;
+/** Kosong berarti chat utama ChatGPT. */
+const hash = () => location.hash.slice(1) || "main";
 
 export function App() {
   const { snapshot: s, online } = useStudio();
-  const [selected, setSelected] = useState<string | null>(hash);
+  const [picked, setSelected] = useState<string | null>(hash);
+  const selected = picked === "main" ? (s?.main ?? null) : picked === "new" ? null : picked;
+  const [permitId, setPermit] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [search, setSearch] = useState<Source | null>(null);
   const [inbox, setInbox] = useState(false);
@@ -43,10 +49,10 @@ export function App() {
     return () => removeEventListener("hashchange", fn);
   }, []);
   const open = useCallback((id: string | null) => {
-    history.replaceState(null, "", id ? `#${id}` : location.pathname);
+    history.replaceState(null, "", `#${id ?? "new"}`);
     setSelected(id);
     setError(null);
-    setPanel((p) => (p?.kind === "task" ? null : p));
+    setPanel((p) => (p?.kind === "context" ? p : null));
     if (innerWidth < 960) setSide(false);
   }, []);
   useEffect(() => {
@@ -88,25 +94,36 @@ export function App() {
   if (!s || !ready) return <p className="boot">{online ? "Menyambungkan…" : "Duo Studio belum jalan. Tutup lalu buka lagi app-nya."}</p>;
   const thread = [...s.threads, ...s.trash].find((t) => t.id === selected);
   const inMemory = selected === "memory";
+  const inAccess = selected === "izin";
+  const page = inMemory ? "Project Memory" : inAccess ? "Izin dan akses" : null;
+  const asking = s.actions.find((a) => a.id === permitId && (a.status === "pending" || a.status === "checking"));
   const waiting = needs(s);
   const task = panel?.kind === "task" ? s.tasks.find((t) => t.id === panel.id) : undefined;
   const docked = width >= 1180;
-  const content = panel && (task ? <TaskPanel key={task.id} task={task} /> : panel.kind === "context" ? <ContextPanel thread={thread} onImport={() => { setPanel(null); setSearch("codex"); }} /> : null);
+  const content = !panel ? null
+    : task ? <TaskPanel key={`${task.id}${panel.kind === "task" && panel.recover}`} task={task} recover={panel.kind === "task" && panel.recover} />
+    : panel.kind === "context" ? <ContextPanel thread={thread} onImport={() => { setPanel(null); setSearch("codex"); }} />
+    : panel.kind === "files" ? <FilesPanel role={panel.role} />
+    : panel.kind === "jobs" ? <JobsPanel role={panel.role} />
+    : panel.kind === "run" ? <RunPanel key={panel.id} id={panel.id} />
+    : panel.kind === "coord" ? <CoordPanel key={panel.id} id={panel.id} />
+    : null;
 
   return (
-    <Studio.Provider value={{ s, act, open, panel: setPanel, menu, view: (items, at) => setShots({ items, at }), notice: (text, undo) => setSaid({ text, undo }) }}>
+    <Studio.Provider value={{ s, act, open, panel: setPanel, permit: setPermit, menu, view: (items, at) => setShots({ items, at }), notice: (text, undo) => setSaid({ text, undo }) }}>
       <div className={`app ${side ? "" : "noside"}`}>
         {side && (
           <nav className="side" aria-label="Percakapan">
             <div className="brand"><i /><b>Duo Studio</b></div>
-            <button type="button" aria-current={(!thread && !inMemory) || undefined} onClick={() => open(null)}><Icon name="plus" />Obrolan baru<kbd>⌘N</kbd></button>
+            <button type="button" aria-current={(!thread && !page) || undefined} onClick={() => open(null)}><Icon name="plus" />Obrolan baru<kbd>⌘N</kbd></button>
             <button type="button" onClick={() => setSearch("duo")}><Icon name="find" />Cari<kbd>⌘K</kbd></button>
-            <button type="button" onClick={() => (waiting.length === 1 ? open(waiting[0]!.threadId) : setInbox(true))}><Icon name="inbox" />Butuh keputusan{waiting.length > 0 && <em>{waiting.length}</em>}</button>
+            <button type="button" onClick={() => setInbox(true)}><Icon name="inbox" />Butuh keputusan{waiting.length > 0 && <em>{waiting.length}</em>}</button>
             <button type="button" aria-current={inMemory || undefined} onClick={() => { open("memory"); setPanel(null); }}><Icon name="box" />Project Memory{s.memory.conflicts.some((c) => c.status === "open") && <em>{s.memory.conflicts.filter((c) => c.status === "open").length}</em>}</button>
-            <Topics selected={selected} edit={setEdit} />
+            <div className="lists"><TeamList selected={selected} /><Topics selected={selected} edit={setEdit} /></div>
             <div className="bottom">
               {alerts.canAsk && <button type="button" onClick={alerts.ask}><Icon name="bell" />Kabarin gua</button>}
               <button type="button" onClick={() => setPanel({ kind: "context" })}><Icon name="book" />Konteks proyek{s.visual.proposal && <em>1</em>}</button>
+              <button type="button" aria-current={inAccess || undefined} onClick={() => { open("izin"); setPanel(null); }}><Icon name="lock" />Izin dan akses</button>
               {s.simulation && <p className="sim">Mode simulasi. Nggak ada aksi nyata.</p>}
             </div>
           </nav>
@@ -115,12 +132,12 @@ export function App() {
         <main>
           <header className="bar">
             <button type="button" className="iconbtn" title="⇧⌘S" aria-label={side ? "Tutup sidebar" : "Buka sidebar"} onClick={() => setSide(!side)}><Icon name="panel" /></button>
-            <p><span>{thread?.topic ?? s.project}</span><b title={thread?.title}>{inMemory ? "Project Memory" : (thread?.title ?? "Obrolan baru")}</b></p>
-            {thread && !thread.deletedAt && <ThreadMenu thread={thread} edit={setEdit} />}
+            <p><span>{thread?.role ? "Tim produksi" : (thread?.topic ?? s.project)}</span><b title={thread?.title}>{page ?? thread?.title ?? "Obrolan baru"}</b></p>
+            {thread && !thread.deletedAt && !thread.role && <ThreadMenu thread={thread} edit={setEdit} />}
             <button type="button" className="ctx" aria-pressed={panel?.kind === "context"} onClick={() => setPanel(panel?.kind === "context" ? null : { kind: "context" })}>Konteks<Icon name="book" /></button>
           </header>
           {!online && <p className="offline" role="alert">Sambungan ke app putus. Yang kelihatan ini kondisi terakhir.</p>}
-          {inMemory ? <Memory /> : thread ? <Thread key={thread.id} thread={thread} online={online} /> : (
+          {inMemory ? <Memory /> : inAccess ? <Permissions /> : thread ? <Thread key={thread.id} thread={thread} online={online} /> : (
             <div className="hero">
               <p>{s.project}</p>
               <h1>Mau garap apa hari ini?</h1>
@@ -136,11 +153,12 @@ export function App() {
           <Dialog title="Butuh keputusan" className="search" onClose={() => setInbox(false)}>
             <h2>Butuh keputusan</h2>
             <ul className="hits">
-              {waiting.map((n) => <li key={n.key}><button type="button" onClick={() => { open(n.threadId); setInbox(false); }}><strong>{n.text}</strong><span>{s.threads.find((t) => t.id === n.threadId)?.topic ?? ""}</span></button></li>)}
+              {waiting.map((n) => <li key={n.key}><button type="button" onClick={() => { n.actionId ? setPermit(n.actionId) : open(n.threadId); setInbox(false); }}><strong>{n.text}</strong><span>{n.who ? s.roles.find((r) => r.id === n.who)?.name : (s.threads.find((t) => t.id === n.threadId)?.topic ?? "")}</span></button></li>)}
               {!waiting.length && <li className="empty">Nggak ada yang nunggu lu.</li>}
             </ul>
           </Dialog>
         )}
+        {asking && <Permit key={asking.id} item={asking} onClose={() => setPermit(null)} />}
         {edit && <EditDialog key={`${edit.kind}${edit.id}`} edit={edit} selected={selected} onClose={() => setEdit(null)} />}
         {shots && <Lightbox items={shots.items} start={shots.at} onClose={() => setShots(null)} />}
         {popup && <Menu key={popup.n} {...popup} onClose={() => setPopup((p) => (p === popup ? null : p))} />}

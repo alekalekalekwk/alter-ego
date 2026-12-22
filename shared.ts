@@ -4,7 +4,7 @@ export const COORDINATOR = "chatgpt";
 
 export type Provider = "codex" | "claude";
 /** Yang bisa dikasih ke peran. Izin eksekusinya diatur app, bukan di sini. */
-export const CAPABILITIES = ["files", "studio_read", "studio_edit", "blender", "audio"] as const;
+export const CAPABILITIES = ["files", "run", "studio_read", "studio_edit", "blender", "audio"] as const;
 export type Capability = (typeof CAPABILITIES)[number];
 
 export interface Role {
@@ -47,6 +47,33 @@ export interface Criterion {
   text: string;
   evidence: EvidenceKind;
   required: boolean;
+  /** Pemeriksaan yang dijalanin app sendiri. Kosong kalau cuma bisa dinilai. */
+  verify?: VerifySpec | null;
+}
+
+export interface VerifySpec {
+  type: "csv" | "backup" | "run";
+  /** csv: file yang diperiksa, relatif dari workspace. */
+  file: string | null;
+  rows: number | null;
+  /** Kolom yang bareng-bareng nggak boleh dobel. */
+  key: string[];
+  numeric: string[];
+  limits: { column: string; min: number | null; max: number | null }[];
+  /** Kolom fase yang nggak boleh kebulatan, minimal sekian angka desimal. */
+  phase: { column: string; decimals: number } | null;
+  /** run: jenis tes yang harus lolos. Python nggak bisa gantiin Luau. */
+  op: CodeOp | null;
+}
+
+/** Hasil pemeriksaan app sendiri, bukan klaim worker. */
+export interface Proof {
+  criterion: string;
+  state: "verified" | "failed" | "missing";
+  note: string;
+  stage: string;
+  attempt: number;
+  at: number;
 }
 
 export interface StagePlan {
@@ -60,6 +87,129 @@ export interface StagePlan {
   /** Id tahap yang harus lolos duluan. */
   needs: string[];
   tools: Capability[];
+  /** Runtime tes yang wajib ada sebelum tahap mulai. */
+  runs?: CodeOp[];
+  /** Paket Python yang dibutuhin tesnya. */
+  packages?: string[];
+}
+
+export type CodeOp = "python" | "luau" | "node";
+export type OpId = "inspect" | "checksum" | "backup" | CodeOp | "media" | "report";
+export type OpPolicy = "off" | "ask" | "task" | "project";
+export const OP_POLICY: Record<OpPolicy, string> = { off: "Disabled", ask: "Ask every time", task: "Allow for this task", project: "Allow approved operation for this project" };
+
+export interface OpInfo {
+  id: OpId;
+  label: string;
+  about: string;
+  /** True kalau ngejalanin script proyek. Sisanya kode app sendiri. */
+  code: boolean;
+  roles: string[];
+  policy: OpPolicy;
+  runtime: { path: string; version: string; hash: string } | null;
+  ready: boolean;
+  /** Kenapa belum bisa dipakai. */
+  note: string;
+}
+
+/** Izin buat satu script dalam satu versi. Berubah satu byte aja, izinnya nggak berlaku. */
+export interface RunGrant {
+  id: string;
+  key: string;
+  op: CodeOp;
+  role: string;
+  script: string;
+  args: string[];
+  bundle: string;
+  taskId: string | null;
+  at: number;
+  usedAt: number | null;
+}
+
+export interface RunAsk {
+  op: CodeOp;
+  script: string;
+  args: string[];
+  runtime: string;
+  reads: string[];
+  writes: string;
+  timeout: number;
+  /** Script ini pernah diizinin, tapi isinya udah beda. */
+  changed: boolean;
+  terms: ("once" | "task" | "project")[];
+}
+
+export interface RunRecord {
+  id: string;
+  op: OpId;
+  role: string;
+  taskId: string;
+  threadId: string;
+  stage: string;
+  attempt: number;
+  title: string;
+  script: string | null;
+  args: string[];
+  /** technical: alatnya yang bermasalah, bukan hasil kerjanya. */
+  status: "running" | "passed" | "failed" | "technical" | "stopped";
+  cause: string | null;
+  reason: string | null;
+  startedAt: number;
+  endedAt: number | null;
+  exit: number | null;
+  runtime: string | null;
+  scriptHash: string | null;
+  inputHash: string | null;
+  /** Cuma dari output script. Kosong kalau script-nya nggak ngelaporin. */
+  progress: { done: number; total: number } | null;
+  outputs: { name: string; size: number; hash: string }[];
+  stdout?: string;
+  stderr?: string;
+}
+
+export interface Backup {
+  id: string;
+  taskId: string;
+  stage: string;
+  briefVersion: number;
+  label: string;
+  auto: boolean;
+  at: number;
+  files: { path: string; size: number; hash: string }[];
+  size: number;
+  /** Kapan salinannya terakhir dicek ulang dan cocok. */
+  verifiedAt: number | null;
+  error: string | null;
+}
+
+export interface CheckRow {
+  id: string;
+  label: string;
+  /** "ask": bisa, tapi nunggu izin owner waktu dipakai. "unknown": belum bisa dibuktiin. */
+  state: "ok" | "missing" | "ask" | "unknown";
+  note: string;
+  required: boolean;
+}
+
+export interface Preflight {
+  at: number;
+  role: string;
+  rows: CheckRow[];
+}
+
+/** Kenapa tahap ketahan, dan apa yang paling sedikit perlu dilakuin owner. */
+export interface Block {
+  kind: "technical";
+  stage: string;
+  cause: string;
+  what: string;
+  need: string;
+  /** Sidik jari kondisinya. Kalau dicoba lagi dan masih sama, model nggak dipanggil. */
+  key: string;
+  count: number;
+  /** Peran lain yang alatnya cukup buat tahap ini. */
+  others: string[];
+  at: number;
 }
 
 export interface Stage extends StagePlan {
@@ -101,8 +251,8 @@ export interface Check {
 
 export interface Correction {
   stage: string;
-  /** "evidence" cuma minta bukti, jadi nggak ngabisin jatah revisi. */
-  kind: "fix" | "evidence";
+  /** Cuma "fix" yang ngabisin jatah revisi. "evidence" minta bukti, "technical" berarti alatnya yang bermasalah. */
+  kind: "fix" | "evidence" | "technical";
   instruction: string;
 }
 
@@ -168,6 +318,16 @@ export interface Task {
   reviews: Review[];
   round: number;
   evidenceRound: number;
+  /** Berapa kali ketahan karena alat, bukan karena hasil kerjanya. */
+  techRound?: number;
+  block?: Block | null;
+  preflight?: Record<string, Preflight>;
+  proofs?: Record<string, Proof>;
+  /** Dijeda owner, beda dari berhenti karena dihentiin. */
+  paused?: boolean;
+  checkpoint?: { at: number; stage: string | null; files: { path: string; hash: string | null }[] } | null;
+  /** Tiap perubahan jatah revisi, sama alasannya. */
+  budget?: { at: number; from: number; to: number; reason: string }[];
   /** Permintaan owner yang belum diproses ChatGPT. */
   note: string | null;
   ownerNotes: string[];
@@ -175,6 +335,8 @@ export interface Task {
   coordinatorSession: string | null;
   usage: Record<string, Usage>;
   pauseNext: boolean;
+  /** Perubahan scope dari owner, nunggu langkah sekarang selesai. */
+  scope?: string | null;
   error: string | null;
   createdAt: number;
   updatedAt: number;
@@ -185,9 +347,132 @@ export interface TimelineEvent {
   /** Id obrolan atau id task. */
   taskId: string;
   lane: Lane;
-  kind: "message" | "tool" | "image" | "audio" | "brief" | "review" | "proposal" | "art_direction" | "error" | "internal" | "task" | "decision";
+  kind: "message" | "tool" | "image" | "audio" | "brief" | "review" | "proposal" | "art_direction" | "error" | "internal" | "task" | "decision"
+    | "progress" | "permit" | "status" | "intent" | "run";
   text: string;
   at: number;
+  meta?: EventMeta;
+}
+
+export type MessageType = "assignment" | "correction" | "progress" | "step" | "result" | "review" | "question" | "answer" | "permit" | "blocked" | "note" | "scope" | "brief";
+
+/** Siapa ngomong ke siapa, soal apa, dan di chat peran mana ini ditampilin. Isinya tetap satu event, jadi nggak ada salinan. */
+export interface EventMeta {
+  /** Peran yang chat-nya nampilin event ini. */
+  room: string | null;
+  from: Lane;
+  to: Lane;
+  type: MessageType;
+  taskId: string | null;
+  stage: string | null;
+  attempt: number | null;
+  topic: string | null;
+  /** Obrolan asal pekerjaannya. */
+  threadId: string | null;
+  artifacts: string[];
+  /** Cuma buat pesan yang dikirim ke peran lain. */
+  status: "sent" | "delivered" | "failed" | null;
+  /** Output teknis yang aman ditampilin, udah disensor. */
+  detail?: string;
+}
+
+/** Yang dihitung sebagai pesan penting di chat peran, dan di chat utama. */
+export const ALERT_ROOM: MessageType[] = ["result", "permit", "blocked"];
+export const ALERT_MAIN: MessageType[] = ["review", "brief", "blocked"];
+/** Pesan koordinasi antar-AI, tanpa langkah teknisnya. */
+export const COORDINATION: MessageType[] = ["assignment", "correction", "result", "review", "question", "answer", "blocked", "note", "scope"];
+
+export interface ProgressItem {
+  text: string;
+  status: "done" | "active" | "todo";
+}
+
+export type RoleState = "ready" | "working" | "queued" | "reviewing" | "waiting" | "blocked" | "offline" | "unavailable";
+
+/** Kondisi satu peran, dihitung dari eksekusi yang beneran hidup, bukan dari status task. */
+export interface Activity {
+  state: RoleState;
+  /** Aktivitas terakhir, atau alasan kenapa nunggu. */
+  note: string;
+  since: number | null;
+  /** Kapan terakhir ada kabar dari prosesnya. */
+  heard: number | null;
+  task: { id: string; title: string; topic: string | null; stage: string; stageTitle: string; attempt: number } | null;
+  unread: number;
+}
+
+/** Satu eksekusi yang lagi hidup di proses ini. Hilang kalau app mati. */
+export interface Run {
+  role: string;
+  taskId: string;
+  stage: string | null;
+  kind: "plan" | "work" | "review";
+  since: number;
+  heard: number;
+  what: string;
+}
+
+export type AccessLevel = "read" | "create" | "write" | "ask" | "none";
+export type AccessTerm = "once" | "task" | "session" | "always";
+export const LEVEL_LABEL: Record<AccessLevel, string> = { read: "Read Only", create: "Read & Create", write: "Read & Write", ask: "Ask Every Time", none: "No Access" };
+
+/** Izin owner buat satu folder. Nggak nambah kemampuan tool peran mana pun. */
+export interface Trust {
+  id: string;
+  path: string;
+  label: string;
+  level: AccessLevel;
+  term: AccessTerm;
+  taskId: string | null;
+  session: string | null;
+  /** Berlaku juga buat subfolder. */
+  deep: boolean;
+  /** Kosong berarti semua peran. */
+  roles: string[] | null;
+  at: number;
+  usedAt: number | null;
+  usedBy: string | null;
+}
+
+/** Hasil nyoba baca folder beneran. Beda dari izin yang disimpan app. */
+export interface Probe {
+  state: "ok" | "denied" | "missing" | "cloud" | "error";
+  note: string;
+  at: number;
+}
+
+export interface TrustRow extends Trust {
+  /** Folder kerja app sendiri, nggak bisa dicabut. */
+  fixed: boolean;
+  vault: boolean;
+  probe: Probe | null;
+}
+
+export interface AccessView {
+  rows: TrustRow[];
+  recommended: { path: string; label: string; level: AccessLevel; why: string }[];
+}
+
+export interface AccessEntry {
+  id: number;
+  at: number;
+  role: string;
+  taskId: string | null;
+  op: string;
+  path: string;
+  verdict: "allow" | "ask" | "deny" | "grant" | "revoke";
+  /** Siapa yang nentuin: kebijakan app, kemampuan peran, macOS, atau sandbox provider. */
+  by: "policy" | "role" | "secret" | "macos" | "provider" | "owner";
+  note: string;
+}
+
+/** Satu permintaan folder, mewakili semua file di dalamnya. */
+export interface FolderAsk {
+  path: string;
+  options: { path: string; label: string }[];
+  level: "read" | "create" | "write";
+  /** Berapa file yang nunggu jawaban ini. */
+  files: string[];
 }
 
 export interface Thread {
@@ -200,6 +485,8 @@ export interface Thread {
   deletedAt?: number | null;
   /** Judulnya masih boleh diganti ChatGPT. */
   autoTitle: boolean;
+  /** Chat permanen punya satu peran. */
+  role?: string;
   createdAt: number;
   updatedAt: number;
 }
@@ -222,7 +509,7 @@ export interface Decision {
   reason?: string | null;
 }
 
-export type ActionKind = "studio" | "upload" | "credit" | "blender" | "play" | "save" | "cloud" | "file" | "other";
+export type ActionKind = "studio" | "upload" | "credit" | "blender" | "play" | "save" | "cloud" | "file" | "folder" | "run" | "other";
 
 export interface ActionClaim {
   summary: string;
@@ -250,6 +537,8 @@ export interface Action {
   cost: { credits: number; label: string } | null;
   baseline: string | null;
   detail: string;
+  folder?: FolderAsk;
+  run?: RunAsk;
   hash: string;
   duplicate: boolean;
   /** Info penting yang kurang. Selama ada isinya, aksi nggak bisa diizinin. */
@@ -297,7 +586,20 @@ export interface Snapshot {
   visual: { text: string; proposal: VisualProposal | null };
   activeTaskId: string | null;
   queue: string[];
-  chat: { threadId: string; lane: Lane } | null;
+  /** Jawaban yang lagi ditulis, dan pesan yang masih antre per obrolan. */
+  chats: { threadId: string; lane: Lane }[];
+  waiting: Record<string, number>;
+  /** Obrolan utama dengan ChatGPT. */
+  main: string;
+  team: Record<string, Activity>;
+  /** Pesan penting yang belum dibaca, per obrolan. */
+  unread: Record<string, number>;
+  run: Run | null;
+  access: AccessView;
+  runner: { ops: OpInfo[]; grants: RunGrant[]; isolation: { ok: boolean; note: string } | null };
+  /** Eksekusi lokal terakhir, tanpa isi output-nya. */
+  runs: RunRecord[];
+  backups: Omit<Backup, "files">[];
   /** Folder dan situs yang boleh jadi sumber gambar. */
   folders: string[];
   hosts: string[];
@@ -471,4 +773,31 @@ export interface ChatPreview {
   topics: string[];
   /** Cuma sebagian pesan terbaru yang dibaca, karena chat-nya kepanjangan. */
   partial: boolean;
+}
+
+/** Label yang bedain jeda, blokir, dan berhenti. "Dijeda" cuma muncul kalau prosesnya beneran udah nggak ada. */
+export function stateLabel(t: Task, s: Pick<Snapshot, "activeTaskId" | "run">): string {
+  const alive = s.activeTaskId === t.id;
+  if (t.state === "stopped") return alive ? "Lagi berhenti" : t.paused ? "Dijeda" : "Berhenti";
+  if (t.pauseNext) return alive && s.run ? "Nunggu langkah ini selesai, lalu dijeda" : "Jeda diminta";
+  if (t.block && ["held", "failed"].includes(t.state)) return "Terblokir";
+  return STATE_LABEL[t.state];
+}
+
+export type Rung = "reported" | "available" | "verified" | "reviewed" | "accepted";
+export const RUNG_LABEL: Record<Rung, string> = { reported: "Dilaporin worker", available: "Buktinya ada", verified: "Dicek app", reviewed: "Direview AD", accepted: "Diterima owner" };
+
+/** Sejauh mana satu kriteria udah dibuktiin. Tiap anak tangga dihitung sendiri, nggak otomatis naik. */
+export function rungs(t: Task, criterion: string): Rung[] {
+  const c = t.brief?.criteria.find((x) => x.id === criterion);
+  const stages = t.stages.filter((s) => s.criteria.includes(criterion));
+  const check = t.checks[criterion];
+  const proof = t.proofs?.[criterion];
+  const out: Rung[] = [];
+  if (stages.some((s) => s.report)) out.push("reported");
+  if (proof ? proof.state !== "missing" : !c?.verify && t.artifacts.some((a) => stages.some((s) => s.id === a.stage && s.attempt === a.attempt))) out.push("available");
+  if (proof?.state === "verified") out.push("verified");
+  if (check && check.by === COORDINATOR && check.status !== "untested" && !check.stale) out.push("reviewed");
+  if (t.decision?.kind === "full" || (check?.by === "lu" && check.status === "pass")) out.push("accepted");
+  return out;
 }

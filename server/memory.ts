@@ -37,7 +37,7 @@ export function agreedBrief(task: Task): string {
 }
 
 /** Paket lengkap buat satu worker. Isinya persis yang dikirim, dan owner bisa ngelihatnya. */
-export function handoff(store: Store, task: Task, stage: Stage, role: Role, memory = ""): string {
+export function handoff(store: Store, task: Task, stage: Stage, role: Role, memory = "", able = ""): string {
   const now = new Map(task.stages.map((s) => [s.id, s.attempt]));
   const files = task.artifacts.filter((a) => a.kind !== "image" && now.get(a.stage) === a.attempt);
   const before = task.stages.filter((s) => s.report && s.id !== stage.id);
@@ -47,6 +47,7 @@ export function handoff(store: Store, task: Task, stage: Stage, role: Role, memo
     ["Yang harus diserahin", list(stage.deliverables)],
     ["Kriteria tahap ini", list(criteriaFor(task, stage).map((c) => `[${c.id}] ${c.text}`))],
     ["Alat", list(stage.tools.map((t) => TOOL_NAMES[t]), "Cuma baca.")],
+    ...(able ? [["Kemampuan yang barusan dicek app", able] as [string, string]] : []),
     ["Keputusan yang dikunci owner", decisionList(locked(store, task.threadId))],
     ["Ringkasan obrolan yang relevan", task.brief!.context_summary],
     ["Arah visual proyek", readArtDirection()],

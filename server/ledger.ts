@@ -1,5 +1,6 @@
 import { createHash, randomUUID } from "node:crypto";
-import type { Action, ActionClaim, ActionKind, Lane, Task, TimelineEvent } from "../shared.ts";
+import type { AccessTerm, Action, ActionClaim, ActionKind, FolderAsk, Lane, RunAsk, Task, TimelineEvent } from "../shared.ts";
+import { type Access, inside, short } from "./access.ts";
 import { BadAction } from "./errors.ts";
 import type { Store } from "./store.ts";
 
@@ -28,6 +29,18 @@ interface Waiting {
   request: ActRequest;
 }
 
+/** Pilihan owner waktu ngizinin satu folder. */
+export interface FolderGrant {
+  path: string;
+  term: AccessTerm;
+  everyone: boolean;
+}
+
+export interface Choice {
+  folder?: FolderGrant;
+  run?: RunAsk["terms"][number];
+}
+
 const ONCE_EVER: ActionKind[] = ["upload", "credit"];
 
 /**
@@ -38,10 +51,13 @@ export class Ledger {
   private waiting = new Map<string, Waiting>();
   /** Id panggilan provider ke id aksi. */
   private calls = new Map<string, string>();
+  /** File yang nunggu jawaban folder yang sama. */
+  private folders = new Map<string, { settle: (a: Answer) => void }[]>();
 
   constructor(
     private store: Store,
-    private hooks: { changed: () => void; log: (taskId: string, lane: Lane, kind: TimelineEvent["kind"], text: string) => void },
+    private hooks: { changed: () => void; log: (taskId: string, lane: Lane, kind: TimelineEvent["kind"], text: string) => void; asked?: (a: Action) => void },
+    private access?: Access,
   ) {}
 
   /** Proses AI yang minta izin udah mati, jadi izinnya hangus. Yang sempat jalan harus dicek owner. */
@@ -70,6 +86,7 @@ export class Ledger {
       createdAt: Date.now(), decidedAt: null, finishedAt: null,
     };
     this.store.addAction(action);
+    this.hooks.asked?.(action);
     return new Promise((resolve) => {
       const cancel = () => {
         if (this.store.moveAction(action.id, ["pending", "checking"], { status: "cancelled", result: "Task dihentiin.", finishedAt: Date.now() })) settle({ ok: false });
@@ -86,7 +103,94 @@ export class Ledger {
     });
   }
 
-  async decide(id: string, hash: string, allow: boolean, rawNote = ""): Promise<string | null> {
+  /** Minta izin satu folder. Permintaan lain ke folder yang sama nebeng, jadi nggak muncul dialog kedua. */
+  folder(who: { task: Task; stage: string; role: string }, file: string, level: FolderAsk["level"], purpose: string, signal: AbortSignal): Promise<Answer> {
+    const mine = this.store.actions(who.task.id).filter((a) => a.kind === "folder" && a.role === who.role && a.folder && inside(file, a.folder.path) && covers(a.folder.level, level));
+    if (mine.some((a) => a.status === "denied")) return Promise.resolve({ ok: false, note: "Owner udah nolak folder ini buat task ini. Kerjain tanpa itu, dan tulis di laporan apa yang kurang." });
+    let action = mine.find((a) => a.status === "pending" && this.folders.has(a.id));
+    if (action) this.store.moveAction(action.id, ["pending"], { status: "pending", folder: { ...action.folder!, files: [...new Set([...action.folder!.files, file])].slice(0, 200) } });
+    else {
+      const options = this.access!.choices(file, who.role);
+      if (!options.length) return Promise.resolve({ ok: false, note: "Folder itu nggak bisa diizinin." });
+      const path = options[0]!.path;
+      action = {
+        id: randomUUID(), taskId: who.task.id, threadId: who.task.threadId, stage: who.stage, briefVersion: who.task.briefVersion, role: who.role, tool: "folder", kind: "folder",
+        claim: { summary: `${level === "read" ? "Baca" : "Nulis ke"} folder ${short(path)}`, adds: [], changes: [], removes: [], rollback: "Bisa dicabut kapan aja di Pengaturan, Izin folder." },
+        flags: [], target: { key: path, label: short(path) }, cost: null, baseline: null, blocked: null, detail: purpose, folder: { path, options, level, files: [file] },
+        hash: createHash("sha256").update(JSON.stringify([who.role, path, level])).digest("hex"), duplicate: false, status: "pending", result: null, createdAt: Date.now(), decidedAt: null, finishedAt: null,
+      };
+      this.store.addAction(action);
+      this.folders.set(action.id, []);
+      this.hooks.asked?.(action);
+    }
+    this.hooks.changed();
+    const { id } = action;
+    return new Promise((resolve) => {
+      const cancel = () => {
+        this.store.moveAction(id, ["pending"], { status: "cancelled", result: "Task dihentiin.", finishedAt: Date.now() });
+        this.finishFolder(id, { ok: false });
+      };
+      signal.addEventListener("abort", cancel, { once: true });
+      this.folders.get(id)!.push({ settle: (a) => (signal.removeEventListener("abort", cancel), resolve(a)) });
+    });
+  }
+
+  /** Minta izin buat ngejalanin satu versi script. */
+  script(who: { task: Task; stage: string; role: string }, ask: RunAsk, signal: AbortSignal): Promise<Answer & { term?: RunAsk["terms"][number] }> {
+    const action: Action = {
+      id: randomUUID(), taskId: who.task.id, threadId: who.task.threadId, stage: who.stage, briefVersion: who.task.briefVersion, role: who.role, tool: `run:${ask.op}`, kind: "run",
+      claim: { summary: `Jalanin ${ask.script}`, adds: [], changes: [ask.writes], removes: [], rollback: "Hasilnya cuma ditulis ke folder itu, dan isi lamanya dibackup dulu." },
+      flags: ask.changed ? ["Script ini pernah jalan, tapi versinya udah beda."] : [], target: { key: ask.script, label: ask.script }, cost: null, baseline: null, blocked: null, detail: "", run: ask,
+      hash: createHash("sha256").update(JSON.stringify([who.role, ask, Date.now()])).digest("hex"), duplicate: false, status: "pending", result: null, createdAt: Date.now(), decidedAt: null, finishedAt: null,
+    };
+    this.store.addAction(action);
+    this.folders.set(action.id, []);
+    this.hooks.asked?.(action);
+    this.hooks.changed();
+    return new Promise((resolve) => {
+      const cancel = () => {
+        this.store.moveAction(action.id, ["pending"], { status: "cancelled", result: "Task dihentiin.", finishedAt: Date.now() });
+        this.finishFolder(action.id, { ok: false });
+      };
+      signal.addEventListener("abort", cancel, { once: true });
+      this.folders.get(action.id)!.push({ settle: (a) => (signal.removeEventListener("abort", cancel), resolve(a)) });
+    });
+  }
+
+  private decideRun(a: Action, hash: string, allow: boolean, note: string, term?: Choice["run"]): string | null {
+    const now = Date.now();
+    if (a.hash !== hash) throw new BadAction("Isinya beda sama yang ditampilin.");
+    if (allow && (!term || !a.run!.terms.includes(term))) throw new BadAction("Pilihan izinnya nggak berlaku.");
+    if (!this.store.moveAction(a.id, ["pending"], { status: allow ? "done" : "denied", decidedAt: now, finishedAt: now, result: allow ? "Diizinin buat versi script ini." : null })) throw new BadAction("Izin ini udah dijawab.");
+    this.hooks.log(a.taskId, "lu", "tool", `${allow ? "Diizinin" : "Ditolak"}: ${label(a)}`);
+    this.finishFolder(a.id, allow ? { ok: true, term } as Answer : { ok: false, note: note || "Owner nolak eksekusi ini. Jangan dicoba lagi, laporin sebagai kendala." });
+    return allow ? null : note || null;
+  }
+
+  private finishFolder(id: string, answer: Answer) {
+    const all = this.folders.get(id);
+    this.folders.delete(id);
+    for (const w of all ?? []) w.settle(answer);
+    this.hooks.changed();
+  }
+
+  private decideFolder(a: Action, hash: string, allow: boolean, note: string, grant?: FolderGrant): string | null {
+    const now = Date.now();
+    if (a.hash !== hash) throw new BadAction("Isinya beda sama yang ditampilin.");
+    if (allow && (!grant || !a.folder!.options.some((o) => o.path === grant.path))) throw new BadAction("Folder itu nggak ada di pilihan.");
+    // Dicek dulu semuanya sebelum statusnya pindah, jadi izin yang gagal disimpan tetap bisa dijawab ulang.
+    if (allow) this.access!.add({ path: grant!.path, level: a.folder!.level, term: grant!.term, roles: grant!.everyone ? null : [a.role], taskId: a.taskId });
+    if (!this.store.moveAction(a.id, ["pending"], { status: allow ? "done" : "denied", decidedAt: now, finishedAt: now, result: allow ? `Diizinin buat ${short(grant!.path)}.` : null })) throw new BadAction("Izin ini udah dijawab.");
+    this.hooks.log(a.taskId, "lu", "tool", allow ? `Folder diizinin: ${short(grant!.path)}` : `Folder ditolak: ${short(a.folder!.path)}`);
+    this.finishFolder(a.id, allow ? { ok: true } : { ok: false, note: note || "Owner nolak folder ini. Kerjain tanpa itu, dan tulis di laporan apa yang kurang." });
+    return allow ? null : note || null;
+  }
+
+  async decide(id: string, hash: string, allow: boolean, rawNote = "", choice?: Choice): Promise<string | null> {
+    if (this.folders.has(id)) {
+      const a = this.store.actions().find((x) => x.id === id)!;
+      return a.run ? this.decideRun(a, hash, allow, rawNote.trim(), choice?.run) : this.decideFolder(a, hash, allow, rawNote.trim(), choice?.folder);
+    }
     const w = this.waiting.get(id);
     const now = Date.now();
     if (!w) throw new BadAction("Izin ini udah nggak berlaku.");
@@ -152,6 +256,8 @@ export class Ledger {
     return a;
   }
 }
+
+const covers = (has: FolderAsk["level"], need: FolderAsk["level"]) => has === need || has === "write";
 
 const label = (a: Action) => a.claim?.summary || a.tool;
 

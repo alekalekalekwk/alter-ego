@@ -1,7 +1,7 @@
 {
   "name": "duo-studio",
   "private": true,
-  "version": "0.4.0",
+  "version": "0.5.0",
   "type": "module",
   "scripts": {
     "dev": "vite build web --logLevel warn && tsx server/index.ts",

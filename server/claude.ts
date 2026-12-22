@@ -4,7 +4,7 @@ import {
   type CanUseTool, createSdkMcpServer, forkSession, getSessionMessages, listSessions, type McpSdkServerConfigWithInstance, type Options, query, type SDKUserMessage, tool,
 } from "@anthropic-ai/claude-agent-sdk";
 import { z } from "zod";
-import type { ActionClaim, Capability, ChatLine, OldChat, Role } from "../shared.ts";
+import type { ActionClaim, Capability, ChatLine, OldChat, ProgressItem, Role } from "../shared.ts";
 import type { ConsultInput, Job, Outcome, RunContext, Worker } from "./agents.ts";
 import { CLAUDE_BIN, STUDIO, STUDIO_COMMAND, STUDIO_READ_TOOLS, WORKSPACE, agentEnv } from "./config.ts";
 import { BadAction } from "./errors.ts";
@@ -15,10 +15,18 @@ import type { StudioProbe } from "./studio.ts";
 
 const DUO = "duo";
 const EXPLAIN = `mcp__${DUO}__jelasin_aksi`;
+const PROGRESS = `mcp__${DUO}__lapor_progres`;
+const OPERATE = `mcp__${DUO}__jalanin_operasi`;
+const STUCK = `mcp__${DUO}__lapor_kendala`;
+const FILE_TOOLS = ["Read", "Write", "Edit", "Glob", "Grep"];
 
 /** Ikut dikirim di tiap tugas, karena di sesi yang dilanjutin aturan ini gampang kelupaan. */
 const RULES = `Aturan izin:
-Setiap aksi yang ngubah sesuatu di luar folder project minta izin owner, satu izin buat satu aksi. Tepat sebelum tiap aksi, panggil ${EXPLAIN} dan jelasin dampaknya pakai bahasa manusia. Tanpa itu app langsung nolak.
+Baca dan nulis file nggak perlu dijelasin dulu. App yang ngecek foldernya, dan nanya owner sekali per folder kalau belum diizinin.
+Aksi yang ngubah Studio, upload, Play, atau Save minta izin owner, satu izin buat satu aksi. Tepat sebelum aksi itu, panggil ${EXPLAIN} dan jelasin dampaknya pakai bahasa manusia. Tanpa itu app langsung nolak. Jangan panggil itu buat baca.
+Kamu nggak punya terminal. Tes, backup, dan checksum lewat ${OPERATE}. Jangan bilang tes lolos atau backup jadi kalau tool itu nggak bilang begitu, soalnya app ngecek sendiri.
+Kalau ketahan karena alat, panggil ${STUCK}. Jangan ngakalin izin.
+Di awal kerja dan tiap ganti langkah, panggil ${PROGRESS} dengan daftar langkahmu. Owner lihat itu langsung, jadi tandain selesai cuma kalau beneran selesai.
 Save, Play, dan upload punya izin sendiri, jadi jangan diselipin di kode. Publish nggak boleh.`;
 
 const STUDIO_RULES = `Aturan Studio:
@@ -47,7 +55,7 @@ export function claudeOptions(role: Pick<Role, "instructions" | "model">, can: C
 }
 
 /** Penjelasan aksi dari Claude, dipakai sekali buat aksi berikutnya. */
-export function explainer() {
+export function explainer(progress?: (items: ProgressItem[]) => void, ctx?: Pick<RunContext, "operate" | "stuck">) {
   let next: ActionClaim | null = null;
   const names = (what: string) => z.array(z.string().max(300)).max(40).describe(what);
   const server: McpSdkServerConfigWithInstance = createSdkMcpServer({
@@ -68,6 +76,46 @@ export function explainer() {
           return { content: [{ type: "text" as const, text: "Dicatat. Jalanin aksinya sekarang." }] };
         },
       ),
+      tool(
+        "lapor_progres",
+        "Tampilin daftar langkah kerja ke owner. Kirim seluruh daftar tiap kali ada yang berubah.",
+        { items: z.array(z.object({ text: z.string().min(2).max(120), status: z.enum(["done", "active", "todo"]) })).min(1).max(12) },
+        async ({ items }) => {
+          progress?.(items);
+          return { content: [{ type: "text" as const, text: "Ditampilin." }] };
+        },
+      ),
+      ...(ctx?.operate ? [
+        tool(
+          "jalanin_operasi",
+          `Jalanin satu operasi lokal lewat app. App yang ngecek izin, sandbox, dan nyatet hasilnya. Nggak ada shell dan nggak ada jaringan.
+- python, luau, node: jalanin script dari workspace. "inputs" itu folder atau file yang boleh dibaca. Hasil ditulis ke env DUO_OUT, dan cuma ke situ. Biar owner lihat kemajuannya, print "PROGRESS 12/486".
+- backup: salin "paths" ke tempat aman dan cek SHA256-nya. Pakai ini, jangan bikin script backup.
+- checksum: SHA256 dari "paths", bisa dibandingin sama "expect" (nama file ke hash).
+- inspect: cek ZIP, JSON, dan CSV di "paths".
+- media: grafik dari CSV lewat "chart", atau lembar perbandingan lewat "images".
+- report: laporan dari eksekusi yang udah kecatat.
+Script yang berubah minta izin lagi, jadi rapihin dulu sebelum dijalanin.`,
+          {
+            op: z.enum(["python", "luau", "node", "backup", "checksum", "inspect", "media", "report"]),
+            script: z.string().max(1_000).optional(), args: z.array(z.string().max(1_000)).max(30).optional(), inputs: z.array(z.string().max(1_000)).max(20).optional(),
+            output: z.string().max(1_000).optional().describe("Folder hasil di workspace. Kosongin buat folder baru."), timeout: z.number().int().min(5).max(900).optional(),
+            paths: z.array(z.string().max(1_000)).max(200).optional(), expect: z.record(z.string(), z.string()).optional(), label: z.string().max(120).optional(),
+            chart: z.object({ file: z.string(), x: z.string(), y: z.array(z.string()).min(1).max(6) }).optional(),
+            images: z.array(z.object({ path: z.string(), label: z.string() })).max(24).optional(),
+          },
+          async (input) => ({ content: [{ type: "text" as const, text: await ctx.operate!(input) }] }),
+        ),
+        tool(
+          "lapor_kendala",
+          "Laporin kalau kamu nggak bisa lanjut karena alat, izin, paket, atau koneksi. Bukan buat kerjaan yang susah. Sesudah ini tulis laporan dan selesai.",
+          { apa: z.string().min(5).max(500), butuh: z.string().min(5).max(300).describe("Tindakan paling kecil yang dibutuhin dari owner") },
+          async ({ apa, butuh }) => {
+            ctx.stuck?.(apa, butuh);
+            return { content: [{ type: "text" as const, text: "Dicatat. Tulis laporanmu, lalu selesai." }] };
+          },
+        ),
+      ] : []),
     ],
   });
   return { server, take: () => [next, (next = null)][0] };
@@ -87,12 +135,14 @@ export class ClaudeAgent implements Worker {
   async work({ stage, role, prompt, images }: Job, ctx: RunContext): Promise<Outcome> {
     const can = role.can.filter((c) => stage.tools.includes(c));
     const studio = can.includes("studio_read") || can.includes("studio_edit");
-    const { server, take } = explainer();
+    const { server, take } = explainer((items) => ctx.log("progress", JSON.stringify(items)), ctx);
     const files = new Set<string>();
 
     const canUseTool: CanUseTool = async (name, input, { signal, toolUseID }) => {
       const no = (message: string) => ({ behavior: "deny" as const, message });
       if (name.startsWith(`mcp__${STUDIO}__`) && !can.includes("studio_edit")) return no("Tahap ini cuma boleh baca Studio.");
+      const file = await untilAborted(signal, ctx.file(name, input, true, toolUseID).then((f) => f ?? { ok: false, none: true }));
+      if (!("none" in file)) return file.ok ? { behavior: "allow", updatedInput: input } : no(file.note ?? "Akses filenya ditolak.");
       const { kind, flags, deny } = classify(name, input);
       if (deny) return no(deny);
       const claim = take();
@@ -110,7 +160,9 @@ export class ClaudeAgent implements Worker {
 
     const options: Options = {
       ...claudeOptions(role, can),
-      allowedTools: [...(claudeOptions(role, can).allowedTools ?? []), EXPLAIN],
+      allowedTools: [...(claudeOptions(role, can).allowedTools ?? []), EXPLAIN, PROGRESS, OPERATE, STUCK],
+      env: { ...agentEnv(), MCP_TOOL_TIMEOUT: "3600000" },
+      hooks: fileGate(ctx),
       mcpServers: { ...claudeOptions(role, can).mcpServers, [DUO]: server },
       canUseTool,
     };
@@ -125,6 +177,7 @@ export class ClaudeAgent implements Worker {
     const options: Options = {
       ...claudeOptions({ ...role, instructions: `${role.instructions}\nKamu lagi ngobrol, bukan ngerjain tahap. Kamu cuma bisa baca. Jawab singkat, dan jangan ngaku udah ngerjain sesuatu.` }, role.can.filter((c) => c === "studio_read")),
       canUseTool: async () => ({ behavior: "deny", message: "Obrolan cuma bisa baca." }),
+      hooks: fileGate(ctx),
     };
     return run(prompt, images, session, options, ctx);
   }
@@ -163,6 +216,22 @@ export class ClaudeAgent implements Worker {
     return { session: sessionId, title: old.title, lines: lastTurns(lastAnswers(lines)) };
   }
 }
+
+/**
+ * Tiap tool file lewat broker dulu, termasuk yang di workspace, jadi pencabutan langsung kerasa. Yang butuh
+ * owner diterusin ke canUseTool. Di obrolan nggak ada yang bisa ditanyain, jadi langsung ditolak di sana.
+ */
+const fileGate = (ctx: RunContext): Options["hooks"] => ({
+  PreToolUse: [{
+    matcher: FILE_TOOLS.join("|"),
+    hooks: [async (e) => {
+      if (e.hook_event_name !== "PreToolUse") return {};
+      const a = await ctx.file(e.tool_name, e.tool_input as Record<string, unknown>, false);
+      if (!a) return {};
+      return { hookSpecificOutput: { hookEventName: "PreToolUse", permissionDecision: a.ok ? "allow" : a.ask ? "ask" : "deny", permissionDecisionReason: a.note } };
+    }],
+  }],
+});
 
 /** Kalau SDK ngebatalin permintaan izinnya sendiri, jangan nunggu owner selamanya. */
 const untilAborted = <T extends { ok: boolean; note?: string }>(signal: AbortSignal, p: Promise<T>): Promise<T | { ok: false; note?: string }> =>
@@ -207,6 +276,8 @@ async function run(text: string, images: string[], session: string | null, optio
   try {
     let report = "";
     let writing = "";
+    /** Hasil baca file nggak dicatat, cuma hasil dari Studio. */
+    const studioCall = new Set<string>();
     const prompt = images.length ? message(text, images) : text;
     for await (const msg of query({ prompt, options: { ...options, abortController, resume: session ?? undefined, includePartialMessages: !!ctx.partial } })) {
       if (msg.type === "system" && msg.subtype === "init") {
@@ -223,7 +294,8 @@ async function run(text: string, images: string[], session: string | null, optio
           if (block.type === "text" && block.text.trim()) ctx.log("message", block.text);
           if (block.type === "tool_use") {
             const input = block.input as Record<string, unknown>;
-            ctx.log("tool", describeTool(block.name, input));
+            if (block.name.startsWith(`mcp__${STUDIO}__`)) studioCall.add(block.id);
+            if (![EXPLAIN, PROGRESS, OPERATE, STUCK].includes(block.name)) ctx.log("tool", describeTool(block.name, input), { id: block.id, detail: detailOf(block.name, input) });
             if ((block.name === "Write" || block.name === "Edit") && typeof input.file_path === "string") more.onWrite?.(input.file_path);
           }
         }
@@ -231,7 +303,10 @@ async function run(text: string, images: string[], session: string | null, optio
       if (msg.type === "user" && Array.isArray(msg.message.content)) {
         for (const block of msg.message.content) {
           if (block.type !== "tool_result") continue;
-          ctx.done(block.tool_use_id, !block.is_error, textOf(block.content));
+          const said = textOf(block.content);
+          ctx.done(block.tool_use_id, !block.is_error, said);
+          if (block.is_error) ctx.detail?.(block.tool_use_id, /EPERM|EACCES|operation not permitted|permission denied/i.test(said) ? `macOS nolak akses ini. ${said}` : `Gagal: ${said}`);
+          else if (studioCall.has(block.tool_use_id)) ctx.detail?.(block.tool_use_id, said);
           if (!Array.isArray(block.content)) continue;
           for (const c of block.content) {
             if (c.type !== "image" || c.source.type !== "base64") continue;
@@ -258,6 +333,14 @@ async function run(text: string, images: string[], session: string | null, optio
   } finally {
     ctx.signal.removeEventListener("abort", abort);
   }
+}
+
+/** Isi teknis yang berguna buat owner: perubahan file dan kode Studio. */
+function detailOf(name: string, input: Record<string, unknown>): string | undefined {
+  if (name === "Edit") return `${String(input.old_string ?? "").replace(/^/gm, "- ")}\n${String(input.new_string ?? "").replace(/^/gm, "+ ")}`;
+  if (name === "Write") return String(input.content ?? "");
+  if (typeof input.code === "string") return input.code;
+  return undefined;
 }
 
 export function describeTool(name: string, input: Record<string, unknown>): string {

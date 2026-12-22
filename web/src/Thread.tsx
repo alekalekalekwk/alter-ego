@@ -2,12 +2,12 @@ import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { COORDINATOR, type Decision, type Thread as Topic, type TimelineEvent } from "../../shared.ts";
 import { Composer, quote } from "./Composer.tsx";
 import { Icon } from "./icons.tsx";
-import { Permit } from "./Permit.tsx";
+import { Choice, RoomFeed, RoomHead } from "./Room.tsx";
 import { Shown } from "./Lightbox.tsx";
 import { Rich } from "./Rich.tsx";
 import { Decide, Revise, TaskBlock, TaskLine } from "./Task.tsx";
 import { Action, Copy, Person, useApp, when } from "./ui.tsx";
-import { post, useEvents, usePartial } from "./useStudio.ts";
+import { older, post, useEvents, usePartial } from "./useStudio.ts";
 
 const BUSY = ["done", "cancelled"];
 
@@ -24,15 +24,16 @@ function group(events: TimelineEvent[]) {
 }
 
 export function Thread({ thread, online }: { thread: Topic; online: boolean }) {
-  const { s, open } = useApp();
-  const events = useEvents("threads", thread.id, online);
-  const tasks = s.tasks.filter((t) => t.threadId === thread.id);
+  const { s, open, permit: showPermit, panel } = useApp();
+  const own = thread.role;
+  const events = useEvents("threads", thread.id, online, own);
+  const tasks = own ? [] : s.tasks.filter((t) => t.threadId === thread.id);
   const focus = tasks.find((t) => !BUSY.includes(t.state));
   const [expanded, setExpanded] = useState<string | null>(null);
   const [asking, setAsking] = useState(false);
   const [revising, setRevising] = useState(false);
-  const [closed, setClosed] = useState<string | null>(null);
-  const permit = s.actions.find((a) => a.threadId === thread.id && (a.status === "pending" || a.status === "checking"));
+  const permits = s.actions.filter((a) => (own ? a.role === own : a.threadId === thread.id) && (a.status === "pending" || a.status === "checking"));
+  const permit = permits[0];
   const unsure = s.actions.filter((a) => a.taskId === focus?.id && a.status === "unknown");
   const decide = focus && (["brief_ready", "result_ready", "reconcile", "failed", "stopped"].includes(focus.state) || (focus.state === "held" && focus.stages.some((x) => x.status === "blocked")));
 
@@ -45,7 +46,18 @@ export function Thread({ thread, online }: { thread: Topic; online: boolean }) {
     return () => removeEventListener("duo-revise", fn);
   }, [focus?.id]);
 
-  const here = s.chat?.threadId === thread.id;
+  // Kebaca kalau chat ini kebuka dan jendelanya lagi dilihat.
+  const unread = own ? (s.team[own]?.unread ?? 0) : (s.unread[thread.id] ?? 0);
+  useEffect(() => {
+    if (!unread || thread.deletedAt) return;
+    const read = () => document.hasFocus() && void post(`threads/${thread.id}/seen`).catch(() => {});
+    read();
+    addEventListener("focus", read);
+    return () => removeEventListener("focus", read);
+  }, [unread, thread.id]);
+
+  const talking = s.chats.find((c) => c.threadId === thread.id);
+  const here = !!talking;
   const writing = usePartial(thread.id, here);
   /** Cuma pesan terakhir yang bisa dijawab ulang, termasuk kalau jawabannya tadi dihentiin. */
   const last = events?.findLast((e) => e.kind === "message" && e.lane !== "app")?.id;
@@ -56,6 +68,7 @@ export function Thread({ thread, online }: { thread: Topic; online: boolean }) {
   const [away, setAway] = useState(false);
   const pinned = useRef(true);
   const placed = useRef(false);
+  const top = useRef(0);
   const toEnd = () => {
     const el = box.current!;
     // Kalau ada keputusan, mulai dari judulnya, bukan dari ujung bawah.
@@ -83,16 +96,23 @@ export function Thread({ thread, online }: { thread: Topic; online: boolean }) {
     const el = box.current!;
     const goal = decide && mark.current ? Math.min(mark.current.offsetTop - 12, el.scrollHeight - el.clientHeight) : el.scrollHeight - el.clientHeight;
     setAway(el.scrollHeight - el.clientHeight - el.scrollTop > 300 && Math.abs(goal - el.scrollTop) > 300);
-    pinned.current = Math.abs(goal - el.scrollTop) < (decide ? 12 : 90);
+    // Isi yang nambah juga micu scroll. Posisinya cuma dilepas kalau owner beneran geser ke atas.
+    const near = Math.abs(goal - el.scrollTop) < (decide ? 12 : 90);
+    pinned.current = near || (pinned.current && el.scrollTop >= top.current - 4);
+    top.current = el.scrollTop;
     if (pinned.current) setBelow(false);
   };
 
   return (
     <>
+      {own && <RoomHead role={own} />}
       <div className="scroll" ref={box} onScroll={onScroll}>
         <article>
           {!events && <p className="empty">Memuat obrolan…</p>}
-          {events && group(events).map((g, i, all) => {
+          {own && events && events.length >= 400 && <Action className="disclose" run={() => older(thread.id, events[0]!.id)}>Muat yang lebih lama</Action>}
+          {own && events && <RoomFeed events={events} role={own} threadId={thread.id} />}
+          {own && events && !events.length && <p className="empty">Belum ada pekerjaan atau obrolan di sini. Tugas dari ChatGPT bakal muncul di chat ini.</p>}
+          {!own && events && group(events).map((g, i, all) => {
             const e = g[0]!;
             if (e.kind === "task") {
               const t = tasks.find((x) => x.id === e.text);
@@ -104,21 +124,22 @@ export function Thread({ thread, online }: { thread: Topic; online: boolean }) {
           })}
           {here && (
             <div className="thinking">
-              <Person id={s.chat!.lane} note={writing ? "lagi nulis" : s.chat!.lane === COORDINATOR ? "lagi mikir" : "lagi bantu ChatGPT ngejawab"} />
+              <Person id={talking!.lane} note={writing ? "lagi nulis" : own || talking!.lane === COORDINATOR ? "lagi mikir" : "lagi bantu ChatGPT ngejawab"} />
               {/* Alamat gambar yang baru ketulis separuh nggak usah kelihatan. */}
               {writing && <div className="body"><Rich text={writing.replace(/!\[[^\]\n]*(\]\([^)\n]*)?$/, "")} /></div>}
             </div>
           )}
           <div ref={mark} />
           {focus && <TaskBlock key={focus.id} task={focus} />}
+          {!own && tasks.length > 0 && <button type="button" className="disclose" onClick={() => panel({ kind: "coord", id: thread.id })}>Tampilkan riwayat koordinasi</button>}
         </article>
       </div>
       <footer>
         {(below || away) && <button type="button" className="newer" aria-label="Ke paling bawah" onClick={toEnd}>{below && "Hasil baru"}<Icon name="down" /></button>}
-        {permit && (
+        {permit && !own && (
           <section className="decide permitbar" aria-label="Izin yang nunggu">
-            <h2>Ada satu izin yang nunggu</h2>
-            <div className="row"><p>{permit.claim?.summary ?? permit.tool}</p><button type="button" className="primary" onClick={() => setClosed(null)}>Lihat izin</button></div>
+            <h2>{s.roles.find((r) => r.id === permit.role)?.name} nunggu izin{permits.length > 1 && `, ${permits.length} permintaan`}</h2>
+            <div className="row"><p>{permit.claim?.summary ?? permit.tool}</p><button type="button" className="primary" onClick={() => showPermit(permit.id)}>Lihat izin</button></div>
           </section>
         )}
         {thread.deletedAt ? (
@@ -134,7 +155,6 @@ export function Thread({ thread, online }: { thread: Topic; online: boolean }) {
           </>
         )}
       </footer>
-      {permit && closed !== permit.id && <Permit key={permit.id} item={permit} onClose={() => setClosed(permit.id)} />}
       {revising && focus && <Revise task={focus} onClose={() => setRevising(false)} />}
     </>
   );
@@ -155,6 +175,8 @@ function Entry({ events, same, last, thread, onBranch }: { events: TimelineEvent
       </details>
     );
   }
+  if (e.kind === "intent") return <Choice event={e} threadId={thread.id} />;
+  if (e.kind === "status") return <div className="statusnote"><small>Dari catatan app, tanpa manggil AI</small><Rich text={e.text} id={e.id} /></div>;
   if (e.lane === "app") return e.kind === "error" ? <p className="problem" role="alert">{e.text}</p> : <p className="note">{e.text}</p>;
   if (e.kind === "decision") {
     const d = s.decisions.find((x) => x.id === e.text);
@@ -188,8 +210,8 @@ function Entry({ events, same, last, thread, onBranch }: { events: TimelineEvent
       {e.kind !== "image" && (
         <div className="acts">
           <Copy icon text={() => text}>Salin pesan</Copy>
-          {mine && e.kind === "message" && <button type="button" aria-label="Ubah pesan" title="Ubah pesan" disabled={!!s.chat} onClick={() => setEditing(true)}><Icon name="edit" /></button>}
-          {last && !s.chat && <Action label="Jawab ulang" run={() => post(`threads/${thread.id}/retry`)}><Icon name="retry" /></Action>}
+          {mine && e.kind === "message" && <button type="button" aria-label="Ubah pesan" title="Ubah pesan" disabled={s.chats.some((c) => c.threadId === thread.id)} onClick={() => setEditing(true)}><Icon name="edit" /></button>}
+          {last && !s.chats.some((c) => c.threadId === thread.id) && <Action label="Jawab ulang" run={() => post(`threads/${thread.id}/retry`)}><Icon name="retry" /></Action>}
           <button type="button" aria-label="Balas" title="Balas" onClick={() => quote(thread.id, text)}><Icon name="reply" /></button>
           <button type="button" aria-label="Aksi lain" title="Aksi lain" aria-haspopup="menu" onClick={(ev) => {
             const b = ev.currentTarget.getBoundingClientRect();
