@@ -1,4 +1,21 @@
 {
   "version": "0.0.1",
-  "configurations": [{ "name": "duo-studio", "runtimeExecutable": "pnpm", "runtimeArgs": ["dev"], "port": 4317 }]
+  "configurations": [
+    {
+      "name": "duo-studio",
+      "runtimeExecutable": "pnpm",
+      "runtimeArgs": [
+        "dev"
+      ],
+      "port": 4317
+    },
+    {
+      "name": "simulasi",
+      "runtimeExecutable": "pnpm",
+      "runtimeArgs": [
+        "simulasi"
+      ],
+      "port": 4318
+    }
+  ]
 }

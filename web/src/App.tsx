@@ -1,46 +1,59 @@
-import { type FormEvent, type ReactNode, useEffect, useRef, useState } from "react";
-import Markdown from "react-markdown";
-import { type Approval, type Brief, CHAT, RUNNING, type Review, type State, type Task, type TimelineEvent } from "../../shared.ts";
-import { ChatView, type Draft } from "./ChatView.tsx";
-import { ImagePicker, useImages } from "./Images.tsx";
-import { useAlerts } from "./useAlerts.ts";
+import { useCallback, useEffect, useState } from "react";
+import { RUNNING, type Snapshot, type Thread as Topic, WAITING } from "../../shared.ts";
+import { Composer } from "./Composer.tsx";
+import { Icon } from "./icons.tsx";
+import { ContextPanel, TaskPanel } from "./Panel.tsx";
+import { Search, type Source } from "./Search.tsx";
+import { Thread } from "./Thread.tsx";
+import { type Act, Dialog, type PanelId, Studio, useWidth } from "./ui.tsx";
+import { needs, useAlerts } from "./useAlerts.ts";
 import { post, useStudio } from "./useStudio.ts";
 
-const STATUS: Record<State, string> = {
-  briefing: "ChatGPT nulis brief",
-  brief_ready: "Brief nunggu lu",
-  crafting: "ChatGPT bikin aset",
-  building: "Claude ngerjain",
-  reviewing: "ChatGPT nge-review",
-  result_ready: "Hasil nunggu lu",
-  done: "Selesai",
-  stopped: "Berhenti",
-  failed: "Gagal",
-};
-
-const STEPS: { state: State; who: string; label: string }[] = [
-  { state: "briefing", who: "chatgpt", label: "Brief" },
-  { state: "brief_ready", who: "lu", label: "Lu cek" },
-  { state: "crafting", who: "chatgpt", label: "Bikin aset" },
-  { state: "building", who: "claude", label: "Dikerjain" },
-  { state: "reviewing", who: "chatgpt", label: "Review" },
-  { state: "result_ready", who: "lu", label: "Lu terima" },
-];
+const hash = () => location.hash.slice(1) || null;
 
 export function App() {
-  const [selected, setSelected] = useState<string | null>(() => location.hash.slice(1) || null);
-  const { snapshot, events, online } = useStudio(selected);
+  const { snapshot: s, online } = useStudio();
+  const [selected, setSelected] = useState<string | null>(hash);
   const [error, setError] = useState<string | null>(null);
-  const [draft, setDraft] = useState<Draft | null>(null);
-  const alerts = useAlerts(snapshot);
+  const [search, setSearch] = useState<Source | null>(null);
+  const [inbox, setInbox] = useState(false);
+  const [panel, setPanel] = useState<PanelId>(null);
+  const [editing, setEditing] = useState(false);
+  const width = useWidth();
+  const [side, setSide] = useState(innerWidth >= 960);
+  const alerts = useAlerts(s);
 
-  const open = (id: string | null) => {
+  useEffect(() => setSide(width >= 960), [width >= 960]);
+  useEffect(() => {
+    const fn = () => setSelected(hash());
+    addEventListener("hashchange", fn);
+    return () => removeEventListener("hashchange", fn);
+  }, []);
+  const open = useCallback((id: string | null) => {
     history.replaceState(null, "", id ? `#${id}` : location.pathname);
-    setError(null);
-    setDraft(null);
     setSelected(id);
-  };
-  const act = async (fn: () => Promise<unknown>) => {
+    setError(null);
+    setPanel((p) => (p?.kind === "task" ? null : p));
+    if (innerWidth < 960) setSide(false);
+  }, []);
+  useEffect(() => {
+    const fn = (e: KeyboardEvent) => {
+      if (!e.metaKey || e.shiftKey || e.altKey) return;
+      if (e.key === "k") setSearch("duo");
+      else if (e.key === "n") open(null);
+      else return;
+      e.preventDefault();
+    };
+    addEventListener("keydown", fn);
+    return () => removeEventListener("keydown", fn);
+  }, [open]);
+  useEffect(() => {
+    if (!error) return;
+    const t = setTimeout(() => setError(null), 9_000);
+    return () => clearTimeout(t);
+  }, [error]);
+
+  const act: Act = async (fn) => {
     setError(null);
     try {
       await fn();
@@ -51,295 +64,116 @@ export function App() {
     }
   };
 
-  if (!snapshot) return <p className="boot">{online ? "Nyambungin…" : "Server Duo Studio nggak jalan. Nyalain dengan pnpm dev."}</p>;
-  const task = snapshot.tasks.find((t) => t.id === selected);
-  const asks = snapshot.approvals.filter((a) => a.taskId === task?.id);
-  const needsYou = (t: Task) =>
-    t.state === "brief_ready" || t.state === "result_ready" || snapshot.approvals.some((a) => a.taskId === t.id);
+  if (!s) return <p className="boot">{online ? "Menyambungkan…" : "Duo Studio belum jalan. Tutup lalu buka lagi app-nya."}</p>;
+  const thread = s.threads.find((t) => t.id === selected);
+  const waiting = needs(s);
+  const task = panel?.kind === "task" ? s.tasks.find((t) => t.id === panel.id) : undefined;
+  const docked = width >= 1180;
+  const content = panel && (task ? <TaskPanel key={task.id} task={task} /> : panel.kind === "context" ? <ContextPanel thread={thread} onImport={() => { setPanel(null); setSearch("codex"); }} /> : null);
 
   return (
-    <div className="app">
-      <nav className="side" aria-label="Task">
-        <h1>Duo Studio</h1>
-        <button className="new" aria-current={(!task && selected !== CHAT) || undefined} onClick={() => open(null)}>Task baru</button>
-        <button className="new" aria-current={selected === CHAT || undefined} onClick={() => open(CHAT)}>
-          Obrolan{snapshot.chat.busy ? ` (${NAMES[snapshot.chat.busy]} ngejawab)` : ""}
-        </button>
-        <ul>
-          {snapshot.tasks.map((t) => (
-            <li key={t.id}>
-              <button className={needsYou(t) ? "needs" : ""} aria-current={t.id === selected || undefined} onClick={() => open(t.id)}>
-                <strong>{t.title}</strong>
-                <span>{status(t, snapshot.activeTaskId, snapshot.approvals)}</span>
-              </button>
-            </li>
-          ))}
-        </ul>
-        {alerts.canAsk && <button className="notify" onClick={alerts.ask}>Kabarin gue kalau giliran gue</button>}
-      </nav>
-      <main>
-        {!online && <p className="alert" role="alert">Koneksi ke server putus. Nyoba nyambung lagi…</p>}
-        {selected === CHAT ? (
-          <ChatView chat={snapshot.chat} events={events} act={act} error={error} makeTask={(d) => {
-            open(null);
-            setDraft(d);
-          }} />
-        ) : task ? (
-          <TaskView key={task.id} task={task} events={events} asks={asks} waiting={RUNNING.includes(task.state) && snapshot.activeTaskId !== task.id} act={act} error={error} />
-        ) : (
-          <NewTask key={draft ? "draft" : "kosong"} draft={draft} act={act} open={open} error={error} />
+    <Studio.Provider value={{ s, act, open, panel: setPanel }}>
+      <div className={`app ${side ? "" : "noside"}`}>
+        {side && (
+          <nav className="side" aria-label="Percakapan">
+            <div className="brand"><i /><b>Duo Studio</b></div>
+            <button type="button" aria-current={!thread || undefined} onClick={() => open(null)}><Icon name="plus" />Obrolan baru</button>
+            <button type="button" onClick={() => setSearch("duo")}><Icon name="find" />Cari<kbd>⌘K</kbd></button>
+            <button type="button" onClick={() => (waiting.length === 1 ? open(waiting[0]!.threadId) : setInbox(true))}><Icon name="inbox" />Butuh keputusan{waiting.length > 0 && <em>{waiting.length}</em>}</button>
+            <Topics s={s} selected={selected} open={open} />
+            <div className="bottom">
+              {alerts.canAsk && <button type="button" onClick={alerts.ask}><Icon name="bell" />Kabarin gua</button>}
+              <button type="button" onClick={() => setPanel({ kind: "context" })}><Icon name="book" />Konteks proyek{s.visual.proposal && <em>1</em>}</button>
+              {s.simulation && <p className="sim">Mode simulasi. Nggak ada aksi nyata.</p>}
+            </div>
+          </nav>
         )}
-      </main>
+        {side && width < 960 && <button type="button" className="shade" aria-label="Tutup sidebar" onClick={() => setSide(false)} />}
+        <main>
+          <header className="bar">
+            <button type="button" className="iconbtn" aria-label={side ? "Tutup sidebar" : "Buka sidebar"} onClick={() => setSide(!side)}><Icon name="panel" /></button>
+            <p><span>{thread?.topic ?? s.project}</span><b title={thread?.title}>{thread?.title ?? "Obrolan baru"}</b></p>
+            {thread && <button type="button" className="iconbtn" aria-label="Atur obrolan" onClick={() => setEditing(true)}><Icon name="dots" /></button>}
+            <button type="button" className="ctx" aria-pressed={panel?.kind === "context"} onClick={() => setPanel(panel?.kind === "context" ? null : { kind: "context" })}>Konteks<Icon name="book" /></button>
+          </header>
+          {!online && <p className="offline" role="alert">Sambungan ke app putus. Yang kelihatan ini kondisi terakhir.</p>}
+          {thread ? <Thread key={thread.id} thread={thread} online={online} /> : (
+            <div className="hero">
+              <p>{s.project}</p>
+              <h1>Mau garap apa hari ini?</h1>
+              <Composer key="baru" threadId={null} focus />
+              <p>Cerita aja maunya apa. ChatGPT yang ngatur siapa yang ngerjain. <button type="button" className="link" onClick={() => setSearch("codex")}>Lanjutkan chat lama</button></p>
+            </div>
+          )}
+        </main>
+        {content && docked && <aside className="panel" aria-label="Detail"><button type="button" className="x" aria-label="Tutup panel" onClick={() => setPanel(null)}><Icon name="close" /></button>{content}</aside>}
+        {content && !docked && <Dialog title="Detail" className="panel" onClose={() => setPanel(null)}>{content}</Dialog>}
+        {search && <Search key={search} start={search} onClose={() => setSearch(null)} />}
+        {inbox && (
+          <Dialog title="Butuh keputusan" className="search" onClose={() => setInbox(false)}>
+            <h2>Butuh keputusan</h2>
+            <ul className="hits">
+              {waiting.map((n) => <li key={n.key}><button type="button" onClick={() => { open(n.threadId); setInbox(false); }}><strong>{n.text}</strong><span>{s.threads.find((t) => t.id === n.threadId)?.topic ?? ""}</span></button></li>)}
+              {!waiting.length && <li className="empty">Nggak ada yang nunggu lu.</li>}
+            </ul>
+          </Dialog>
+        )}
+        {editing && thread && <EditThread thread={thread} onClose={() => setEditing(false)} act={act} topics={topicsOf(s)} onArchive={() => open(null)} />}
+        {error && <div className="toast" role="alert">{error}<button type="button" aria-label="Tutup pesan" onClick={() => setError(null)}><Icon name="close" /></button></div>}
+      </div>
+    </Studio.Provider>
+  );
+}
+
+const topicsOf = (s: Snapshot) => [...new Set(s.threads.flatMap((t) => t.topic ?? []))];
+
+function Topics({ s, selected, open }: { s: Snapshot; selected: string | null; open: (id: string) => void }) {
+  const shown = s.threads.filter((t) => !t.archived);
+  const row = (t: Topic) => {
+    const tasks = s.tasks.filter((x) => x.threadId === t.id);
+    const wait = tasks.some((x) => WAITING.includes(x.state)) || s.actions.some((a) => a.threadId === t.id);
+    const run = s.chat?.threadId === t.id || tasks.some((x) => RUNNING.includes(x.state));
+    return (
+      <li key={t.id}>
+        <button type="button" title={t.title} aria-current={t.id === selected || undefined} onClick={() => open(t.id)}>
+          <span>{t.title}</span>{wait ? <i className="dot wait" aria-label="Butuh keputusan" /> : run ? <i className="dot run" aria-label="Lagi jalan" /> : null}
+        </button>
+      </li>
+    );
+  };
+  const pinned = shown.filter((t) => t.pinned);
+  const rest = shown.filter((t) => !t.pinned);
+  return (
+    <div className="topics">
+      {pinned.length > 0 && <><h2>Disematkan</h2><ul>{pinned.map(row)}</ul></>}
+      <h2>{s.project}</h2>
+      {[...new Set(rest.flatMap((t) => t.topic ?? []))].map((topic) => (
+        <details key={topic} open><summary><Icon name="folder" />{topic}</summary><ul>{rest.filter((t) => t.topic === topic).map(row)}</ul></details>
+      ))}
+      <ul>{rest.filter((t) => !t.topic).map(row)}</ul>
+      {!shown.length && <p className="empty">Belum ada obrolan.</p>}
     </div>
   );
 }
 
-function status(t: Task, activeId: string | null, approvals: Approval[]) {
-  const ask = approvals.find((a) => a.taskId === t.id);
-  if (ask) return `${NAMES[ask.lane]} minta izin`;
-  if (RUNNING.includes(t.state) && t.id !== activeId) return "Ngantre";
-  return STATUS[t.state];
-}
-
-/** Aset cuma muncul di langkah kalau task-nya emang bisa bikin aset. */
-function stepsFor(t: Task) {
-  const assets = (t.useBlender || t.useAudio) && (!t.brief || (t.brief.assets?.length ?? 0) > 0);
-  const claude = !assets || t.brief?.needs_claude !== false || !!t.report;
-  return STEPS.filter((s) => (s.state !== "crafting" || assets) && (s.state !== "building" || claude));
-}
-
-export const TOOLS = [
-  { key: "useStudio", name: "Roblox Studio", text: "Dua AI bisa baca place yang lagi kebuka. Setiap Claude mau ngubah sesuatu, dia minta izin dulu." },
-  { key: "useBlender", name: "Blender", text: "ChatGPT bikin model 3D di file terpisah. Scene yang lagi lu buka nggak kesentuh." },
-  { key: "useAudio", name: "ElevenLabs", text: "ChatGPT bikin SFX, musik, dan suara. Setiap generate minta izin dan nampilin perkiraan biayanya." },
-] as const;
-
-export type Act = (fn: () => Promise<unknown>) => Promise<boolean>;
-
-function NewTask({ draft, act, open, error }: { draft: Draft | null; act: Act; open: (id: string) => void; error: string | null }) {
-  const [request, setRequest] = useState(draft?.request ?? "");
-  const [tools, setTools] = useState({ useStudio: draft?.useStudio ?? false, useBlender: draft?.useBlender ?? false, useAudio: draft?.useAudio ?? false });
-  const pics = useImages(draft?.images);
-  const [busy, setBusy] = useState(false);
-  const submit = async (e: FormEvent) => {
-    e.preventDefault();
-    setBusy(true);
-    await act(async () => open((await post<Task>("tasks", { request, images: pics.images, ...tools })).id));
-    setBusy(false);
-  };
+function EditThread({ thread, topics, act, onClose, onArchive }: { thread: Topic; topics: string[]; act: Act; onClose: () => void; onArchive: () => void }) {
+  const [title, setTitle] = useState(thread.title);
+  const [topic, setTopic] = useState(thread.topic ?? "");
+  const save = async (patch: Partial<Topic>) => (await act(() => post(`threads/${thread.id}`, patch))) && onClose();
   return (
-    <form className="compose" onSubmit={submit}>
-      <label htmlFor="request">Mau bikin apa di game lu?</label>
-      <p>ChatGPT nulis brief-nya dulu. Claude baru mulai setelah lu setuju.</p>
-      <textarea id="request" autoFocus rows={7} value={request} onChange={(e) => setRequest(e.target.value)} onPaste={pics.onPaste} placeholder="Contoh: script pintu toko yang kebuka pelan waktu pemain deket, terus nutup lagi setelah 3 detik." />
-      <ImagePicker state={pics} />
-      <fieldset>
-        <legend>Sambungin ke</legend>
-        {TOOLS.map(({ key, name, text }) => (
-          <label className="check" key={key}>
-            <input type="checkbox" checked={tools[key]} onChange={(e) => setTools({ ...tools, [key]: e.target.checked })} />
-            <span><strong>{name}</strong>{text}</span>
-          </label>
-        ))}
-      </fieldset>
-      {error && <p className="alert" role="alert">{error}</p>}
-      <button className="primary" disabled={busy || pics.busy || !request.trim()}>Minta brief</button>
-    </form>
-  );
-}
-
-/** Nempel di bawah sampai user sendiri yang scroll ke atas. */
-export function useStickyScroll(deps: unknown[]) {
-  const ref = useRef<HTMLDivElement>(null);
-  const pinned = useRef(true);
-  const lastTop = useRef(0);
-  const stick = () => {
-    const el = ref.current;
-    if (el && pinned.current) el.scrollTop = el.scrollHeight;
-  };
-  useEffect(stick, deps);
-  const onScroll = () => {
-    const el = ref.current!;
-    const atBottom = el.scrollHeight - el.scrollTop - el.clientHeight < 80;
-    pinned.current = atBottom || (pinned.current && el.scrollTop >= lastTop.current);
-    lastTop.current = el.scrollTop;
-  };
-  return { ref, onScroll, onLoadCapture: stick };
-}
-
-function TaskView({ task, events, asks, waiting, act, error }: {
-  task: Task; events: TimelineEvent[]; asks: Approval[]; waiting: boolean; act: Act; error: string | null;
-}) {
-  const scroll = useStickyScroll([events.length, asks.length, task.state]);
-
-  const at = task.state === "stopped" || task.state === "failed" ? task.resumeState : task.state;
-  const steps = stepsFor(task);
-  const current = task.state === "done" ? steps.length : steps.findIndex((s) => s.state === at);
-
-  return (
-    <>
-      <header className="top">
-        <h2>{task.title}</h2>
-        {RUNNING.includes(task.state) && <button onClick={() => act(() => post(`tasks/${task.id}/stop`))}>Hentiin</button>}
-      </header>
-      <ol className="steps">
-        {steps.map((s, i) => (
-          <li key={s.state} className={`${s.who} ${i < current ? "past" : i === current ? "now" : ""}`} aria-current={i === current ? "step" : undefined}>
-            {s.label}
-          </li>
-        ))}
-      </ol>
-      <div className="lanes" {...scroll}>
-        <div className="heads" aria-hidden="true"><span className="chatgpt">ChatGPT, art director</span><span className="claude">Claude, programmer</span></div>
-        {group(events).map((g) => <Entry key={g[0]!.id} events={g} />)}
-        {RUNNING.includes(task.state) && !asks.length && (
-          <p className={`working ${waiting ? "" : task.state === "building" ? "claude" : "chatgpt"}`} role="status">
-            {waiting ? "Ngantre, nunggu task lain selesai." : `${STATUS[task.state]}…`}
-          </p>
-        )}
-      </div>
-      <Decision task={task} asks={asks} act={act} error={error} />
-    </>
-  );
-}
-
-/** Tool yang berurutan dari AI yang sama digabung, biar timeline nggak penuh. */
-export function group(events: TimelineEvent[]) {
-  const out: TimelineEvent[][] = [];
-  for (const e of events) {
-    const last = out.at(-1);
-    if (e.kind === "tool" && last?.[0]!.kind === "tool" && last[0]!.lane === e.lane) last.push(e);
-    else out.push([e]);
-  }
-  return out;
-}
-
-export const NAMES = { lu: "Lu", chatgpt: "ChatGPT", claude: "Claude", app: "Duo Studio" };
-
-export function Entry({ events }: { events: TimelineEvent[] }) {
-  const e = events[0]!;
-  let body: ReactNode;
-  if (e.kind === "tool" && e.lane === "lu") {
-    body = <p className="tools">{events.map((t) => t.text).join(", ")}</p>;
-  } else if (e.kind === "tool") {
-    body = (
-      <details className="tools">
-        <summary>{events.length === 1 ? e.text : `${events.length} langkah, terakhir: ${events.at(-1)!.text}`}</summary>
-        <ul>{events.map((t) => <li key={t.id}>{t.text}</li>)}</ul>
-      </details>
-    );
-  } else if (e.kind === "image") {
-    body = <a href={`/images/${e.text}`} target="_blank" rel="noreferrer"><img src={`/images/${e.text}`} alt={`Gambar dari ${NAMES[e.lane]}`} /></a>;
-  } else if (e.kind === "audio") body = <audio controls preload="metadata" src={`/images/${e.text}`} />;
-  else if (e.kind === "brief") body = <BriefView brief={JSON.parse(e.text)} />;
-  else if (e.kind === "review") body = <ReviewView review={JSON.parse(e.text)} />;
-  else if (e.kind === "error") body = <p className="error">{e.text}</p>;
-  else body = <Markdown>{e.text}</Markdown>;
-  return (
-    <article className={`entry ${e.lane} ${e.kind}`}>
-      <h3>{NAMES[e.lane]}</h3>
-      {body}
-    </article>
-  );
-}
-
-function BriefView({ brief: b }: { brief: Brief }) {
-  return (
-    <>
-      <h4>{b.title}</h4>
-      <p>{b.summary}</p>
-      <h5>Arah visual</h5><Markdown>{b.visual_direction}</Markdown>
-      <h5>Catatan teknis</h5><Markdown>{b.technical_notes}</Markdown>
-      <h5>Yang dibuat</h5><List items={b.deliverables} />
-      <h5>Kriteria selesai</h5><List items={b.acceptance} />
-      {b.assets?.length > 0 && <><h5>Aset yang dibikin ChatGPT</h5><List items={b.assets} /></>}
-    </>
-  );
-}
-
-function ReviewView({ review: r }: { review: Review }) {
-  return (
-    <>
-      <h4>{r.verdict === "approve" ? "Lolos review" : "Perlu revisi"}</h4>
-      <Markdown>{r.summary}</Markdown>
-      {r.issues.length > 0 && <><h5>Buat Claude</h5><List items={r.issues} /></>}
-      {r.asset_issues?.length > 0 && <><h5>Buat ChatGPT</h5><List items={r.asset_issues} /></>}
-    </>
-  );
-}
-
-const List = ({ items }: { items: string[] }) => <ul>{items.map((i) => <li key={i}>{i}</li>)}</ul>;
-
-const ACTIONS: Record<string, string> = {
-  execute_blender_code_for_cli: "ngejalanin script Blender",
-  creative_generate_in_flow: "generate audio, ini makan kredit",
-  creative_generate_speech: "generate suara, ini makan kredit",
-  mcp__Roblox_Studio__execute_luau: "ngejalanin Luau di Studio",
-  mcp__Roblox_Studio__open_cloud_invoke: "manggil Roblox Open Cloud, hasil upload permanen",
-};
-
-/** Satu-satunya tempat kuning di app: semua yang nunggu keputusan user. */
-function Decision({ task, asks, act, error }: { task: Task; asks: Approval[]; act: Act; error: string | null }) {
-  const [note, setNote] = useState("");
-  const alert = error && <p className="alert" role="alert">{error}</p>;
-  const ask = asks[0];
-
-  if (ask) {
-    const answer = async (decision: string) =>
-      (await act(() => post(`approvals/${ask.id}`, { decision, note: decision === "deny" ? note : undefined }))) && setNote("");
-    return (
-      <section className="decide" aria-label="Izin">
-        <h3>{NAMES[ask.lane]} mau {ACTIONS[ask.tool] ?? `pakai ${ask.tool.replace(/^mcp__.+?__/, "")}`}</h3>
-        <pre tabIndex={0}>{ask.detail}</pre>
-        {ask.lane === "claude" && (
-          <>
-            <label htmlFor="why">Arahan kalau ditolak (opsional)</label>
-            <textarea id="why" rows={1} value={note} onChange={(e) => setNote(e.target.value)} placeholder="Misalnya: taruh di ServerStorage aja" />
-          </>
-        )}
-        {alert}
-        <div className="row">
-          <button className="primary" onClick={() => answer("once")}>Izinin sekali</button>
-          {!ask.onceOnly && <button onClick={() => answer("task")}>Izinin selama task ini</button>}
-          <button onClick={() => answer("deny")}>{note.trim() && ask.lane === "claude" ? "Tolak dan kirim arahan" : "Tolak"}</button>
+    <Dialog title="Atur obrolan" onClose={onClose}>
+      <h2>Atur obrolan</h2>
+      <form onSubmit={(e) => { e.preventDefault(); void save({ title, topic: topic.trim() || null }); }}>
+        <label>Judul<input value={title} maxLength={80} onChange={(e) => setTitle(e.target.value)} /></label>
+        <label>Topik<input value={topic} maxLength={40} list="topik" placeholder="Misalnya nama monster atau area" onChange={(e) => setTopic(e.target.value)} /></label>
+        <datalist id="topik">{topics.map((t) => <option key={t} value={t} />)}</datalist>
+        <p>Keputusan yang dikunci dibagi ke semua obrolan di topik yang sama.</p>
+        <div className="row end">
+          <button type="button" onClick={() => save({ pinned: !thread.pinned })}>{thread.pinned ? "Lepas sematan" : "Sematkan"}</button>
+          <button type="button" onClick={async () => { if (await save({ archived: !thread.archived }) && !thread.archived) onArchive(); }}>{thread.archived ? "Pulihkan" : "Arsipkan"}</button>
+          <button type="submit" className="primary" disabled={!title.trim()}>Simpan</button>
         </div>
-      </section>
-    );
-  }
-
-  if (task.state === "stopped" || task.state === "failed") {
-    return (
-      <section className="decide" aria-label="Lanjutin">
-        <h3>{task.state === "failed" ? "Task-nya gagal di tengah jalan" : "Task-nya berhenti"}</h3>
-        {alert}
-        <div className="row">
-          <button className="primary" onClick={() => act(() => post(`tasks/${task.id}/resume`))}>Lanjutin dari tahap ini</button>
-        </div>
-      </section>
-    );
-  }
-
-  if (task.state !== "brief_ready" && task.state !== "result_ready") return alert || null;
-  const isBrief = task.state === "brief_ready";
-  const revise = async (who?: string) => (await act(() => post(`tasks/${task.id}/revise`, { note, who }))) && setNote("");
-  const unresolved = !isBrief && task.review?.verdict === "revise";
-  return (
-    <section className="decide" aria-label="Keputusan">
-      <h3>
-        {isBrief ? "Brief-nya udah pas?" : unresolved ? "ChatGPT masih nemu masalah setelah 2 revisi. Terima atau minta ubah?" : "ChatGPT udah ngelolosin. Hasilnya lu terima?"}
-      </h3>
-      <label htmlFor="note">Catatan perubahan</label>
-      <textarea id="note" rows={2} value={note} onChange={(e) => setNote(e.target.value)} placeholder={isBrief ? "Misalnya: warnanya lebih hangat" : "Misalnya: pintunya kecepetan"} />
-      {alert}
-      <div className="row">
-        <button className="primary" onClick={() => act(() => post(`tasks/${task.id}/approve`))}>
-          {isBrief ? "Setujui, suruh Claude kerjain" : "Terima hasil"}
-        </button>
-        <button disabled={!note.trim()} onClick={() => revise()}>{isBrief ? "Minta ChatGPT ubah brief" : "Minta Claude ubah"}</button>
-        {!isBrief && (task.useBlender || task.useAudio) && (
-          <button disabled={!note.trim()} onClick={() => revise("chatgpt")}>Minta ChatGPT ubah aset</button>
-        )}
-      </div>
-    </section>
+      </form>
+    </Dialog>
   );
 }

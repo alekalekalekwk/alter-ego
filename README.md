@@ -1,48 +1,65 @@
 # Duo Studio
 
-App lokal buat bikin game Roblox bareng dua AI. ChatGPT jadi art director, Claude jadi programmer, dan lu yang mutusin.
+App Mac buat bikin game Roblox bareng beberapa AI. Lu ngobrol sama ChatGPT, dia yang nyusun rencana dan ngebagi kerjaan ke peran lain, dan app yang ngejalanin antrean, konteks, dan izinnya.
 
 ## Jalanin
 
+Pasang atau perbarui app Mac-nya ke `/Applications` (tutup dulu app-nya kalau lagi kebuka):
+
 ```bash
-pnpm dev
+pnpm app
 ```
 
-Buka http://localhost:4317. Codex dan Claude Code harus udah login di Mac ini. Kalau mau pakai Studio, buka dulu place-nya.
+Habis itu buka **Duo Studio** dari Launchpad atau Spotlight. Nutup jendela nggak matiin app, jadi task tetap jalan. Keluar pakai Cmd+Q.
+
+Buat ngembangin app-nya, `pnpm dev` jalan di http://localhost:4317. App dan `pnpm dev` pakai data yang sama, jadi nggak bisa jalan barengan.
+
+Codex dan Claude Code harus udah login di Mac ini. Kalau mau pakai Studio, buka dulu place-nya.
 
 ## Obrolan
 
-Ngobrol sama ChatGPT atau Claude di satu tempat. AI yang satu otomatis dikasih isi obrolan lu dengan yang lain, jadi nggak perlu copy paste. Lu juga bisa nempel gambar.
+Cerita aja maunya apa. Default-nya **Auto**: ChatGPT yang mutusin dijawab langsung, nanya peran lain dulu, atau dijadiin task. Kalau mau ngomong langsung ke peran lain, pakai `@claude` atau dropdown di kotak pesan. Obrolan antarperan dilipat, dan bisa dibuka.
 
-Obrolan cuma bisa baca, jadi tetap bisa dipakai waktu ada task yang jalan. ChatGPT bisa ngusulin task atau arah visual baru, dan lu yang mutusin dipakai atau nggak.
+Obrolan cuma bisa baca, dan isinya nggak pernah dianggap izin.
+
+- **Topik:** keputusan yang dikunci dibagi ke obrolan di topik yang sama, dan nggak bocor ke topik lain.
+- **Pesan** bisa dibalas, dijadiin task, dikunci jadi keputusan, atau dicabangin.
+- **Lanjutkan chat lama** nyalin chat Codex atau Claude Code yang tersimpan di Mac ini, lengkap dengan ingatannya. Yang asli nggak berubah.
+- **Pintasan:** `⌘N` obrolan baru, `⌘K` cari, `Enter` kirim, `Shift+Enter` baris baru.
 
 ## Alur task
 
-1. Lu nulis permintaan.
-2. ChatGPT nulis brief. **Lu setujui atau minta ubah.**
-3. ChatGPT bikin model 3D dan audio, kalau brief-nya butuh.
-4. Claude ngerjain kode dan Studio. Dilewatin kalau task-nya cuma aset.
-5. ChatGPT nge-review hasil aslinya. Kalau kurang, balik ke yang ngerjain, maksimal 2 kali otomatis.
-6. **Lu terima atau minta ubah.**
+1. ChatGPT nulis brief: tahap, peran, alat, batasan, dan kriteria beserta bukti yang dibutuhin. App nolak rencana yang nggak bisa dijalanin.
+2. **Lu setujui atau minta revisi.** Ini belum ngizinin aksi apa pun.
+3. App ngejalanin tahapnya satu-satu dan ngirim paket serah terima ke tiap peran.
+4. Tiap hasil balik ke ChatGPT buat direview. Kalau kurang, dia nulis brief perbaikan. Maksimal dua putaran otomatis per versi brief.
+5. **Lu terima, minta revisi, atau terima desainnya aja** sambil nahan pemasangan.
 
-## Siapa boleh apa
+Kriteria cuma bisa lulus kalau app megang bukti yang cocok. Gerak butuh video, perilaku Play butuh aksi Play yang tercatat, bunyi dan rasa main dinilai lu. Selain itu statusnya "belum diuji".
 
-| | ChatGPT | Claude |
+## Izin
+
+Satu izin cuma buat satu aksi: ngubah Studio, script Blender, generate audio, upload, Play, atau Save. App baca sendiri targetnya, lalu ngecek ulang target, isi script, dan biaya tepat sebelum jalan. Kalau ada yang berubah, izinnya hangus. Publish nggak ada di app.
+
+Setiap aksi dicatat ke disk. Kalau app mati di tengah aksi, task-nya ditahan sampai lu ngecek hasilnya, dan aksinya nggak diulang sendiri. Upload dan generate yang persis sama ditolak.
+
+## Peran
+
+| Peran | Lewat | Alat |
 |---|---|---|
-| File di `workspace/` | Baca | Baca dan tulis, tanpa izin per file |
-| File di luar `workspace/` | Bisa baca | Minta izin |
-| Roblox Studio, baca | Bisa | Bisa |
-| Roblox Studio, ngubah atau playtest | Nggak bisa | Minta izin setiap kali |
-| Terminal | Cuma baca | Nggak ada |
-| Blender | Minta izin tiap script, cuma di file dalam `workspace/` | Nggak bisa |
-| ElevenLabs | Minta izin tiap generate, dengan perkiraan biaya | Nggak bisa |
-| Upload ke Roblox | Nggak bisa | Minta izin satu-satu, karena permanen |
+| ChatGPT, Art Director | Codex | Baca aja, termasuk Studio |
+| Claude, Lead Programmer | Claude | File di `workspace/`, Studio |
+| Astra, 3D Artist | Codex | Blender |
+| Lead Horror Designer | Codex | Baca aja, termasuk Studio |
+| GPT Audio | Codex | ElevenLabs |
 
-Cuma satu tahap task yang jalan di satu waktu, jadi dua AI nggak pernah ngubah game barengan.
+Peran bisa diubah atau ditambah lewat `data/roles.json`, tanpa restart:
 
-Waktu nolak permintaan Claude, lu bisa nulis arahan. Claude langsung nyesuaiin, dan ChatGPT ikut tahu waktu review.
+```json
+[{ "id": "ui", "name": "UI Designer", "title": "HUD dan menu", "via": "codex", "can": ["studio_read"], "instructions": "Kamu UI designer game ini." }]
+```
 
-"Izinin selama task ini" berlaku buat semua pemakaian tool itu sampai task selesai. Buat `execute_luau`, itu artinya kode apa pun, jadi pakai seperlunya.
+`via` isinya `codex`, `claude`, atau `null` kalau belum punya konektor. Peran yang nggak nyambung ditahan, dan app nyiapin paket serah terimanya. `"off": true` ngilangin peran bawaan.
 
 ## Blender dan ElevenLabs
 
@@ -57,11 +74,13 @@ codex mcp login elevencreative
 
 ## Isi folder
 
-- `workspace/ART_DIRECTION.md`: gaya game lu. ChatGPT baca ini setiap bikin brief baru. Versi lamanya disimpan di `data/art-direction/`.
-- `workspace/tasks/<id>/`: brief dan review tiap task.
-- `workspace/assets/<id>/`: model, preview, dan audio tiap task.
-- `data/`: riwayat, obrolan, dan gambar.
-- `server/flow.ts`: alur kerja. `server/director.ts` dan `server/claude.ts`: kerjaan tiap AI. `server/policy.ts`: aturan izin ChatGPT. `server/chat.ts`: obrolan.
+- `workspace/ART_DIRECTION.md`: arah visual proyek. Perubahannya lewat usulan di panel Konteks, dan versi lamanya disimpan.
+- `workspace/tasks/<id>/`: catatan task dan paket serah terima.
+- `workspace/assets/<id>/`: model, video, dan audio tiap task.
+- `data/`: riwayat, izin, gambar, dan salinan tiap versi bukti.
+- `server/flow.ts` ngejalanin rencana, `ledger.ts` izin, `evidence.ts` aturan bukti, `memory.ts` konteks, `chat.ts` obrolan, `director.ts` dan `claude.ts` sambungan ke AI.
+- `fixtures/`: AI palsu buat simulasi dan tes.
+- `desktop/`: jendela app Mac dan skrip buat ngerakitnya.
 
 `workspace/` dan `data/` nggak masuk Git.
 
@@ -75,6 +94,9 @@ Lewat environment variable: `DUO_WORKSPACE` (folder project game), `DUO_DATA`, `
 pnpm check
 pnpm test
 pnpm cek-koneksi
+pnpm simulasi
 ```
 
 `cek-koneksi` ngecek sambungan ke Studio, Blender, dan ElevenLabs. Dia nggak manggil model dan nggak makan kredit.
+
+`simulasi` jalan di http://localhost:4318 dengan AI palsu dan folder sementara. Nggak ada AI, Studio, Blender, atau kredit yang kepakai.

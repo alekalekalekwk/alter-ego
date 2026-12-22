@@ -6,3 +6,6 @@ data/
 
 # Isi game, arah visual, dan hasil kerja AI tetap di Mac ini.
 workspace/
+
+# Cadangan lokal sebelum perubahan besar.
+backups/

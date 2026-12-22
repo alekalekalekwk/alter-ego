@@ -1,21 +1,27 @@
 import { useEffect, useRef, useState } from "react";
-import type { Snapshot } from "../../shared.ts";
+import { type Snapshot, WAITING } from "../../shared.ts";
 
-/** Semua yang lagi nunggu user: kunci unik ke kalimat notifikasinya. */
-function waiting(s: Snapshot): Map<string, string> {
-  const out = new Map<string, string>();
-  for (const t of s.tasks) {
-    if (t.state === "brief_ready") out.set(`${t.id}:brief:${t.updatedAt}`, `Brief siap dicek: ${t.title}`);
-    if (t.state === "result_ready") out.set(`${t.id}:hasil:${t.updatedAt}`, `Hasil siap dicek: ${t.title}`);
-    if (t.state === "failed") out.set(`${t.id}:gagal:${t.updatedAt}`, `Task gagal: ${t.title}`);
+export interface Need {
+  key: string;
+  threadId: string;
+  text: string;
+}
+
+/** Semua yang lagi nunggu owner, yang paling nahan kerjaan duluan. */
+export function needs(s: Snapshot): Need[] {
+  const out: Need[] = [];
+  const title = (id: string) => s.tasks.find((t) => t.id === id)?.title ?? "";
+  for (const a of s.actions) {
+    if (a.status === "pending") out.push({ key: a.id, threadId: a.threadId, text: `Izin: ${a.claim?.summary ?? title(a.taskId)}` });
   }
-  for (const a of s.approvals) {
-    out.set(a.id, `${a.lane === "claude" ? "Claude" : "ChatGPT"} minta izin: ${s.tasks.find((t) => t.id === a.taskId)?.title ?? ""}`);
+  const LABEL = { brief_ready: "Brief siap dicek", result_ready: "Hasil siap dicek", reconcile: "Ada aksi yang perlu dicek", failed: "Task gagal" } as Record<string, string>;
+  for (const t of s.tasks) {
+    if (WAITING.includes(t.state)) out.push({ key: `${t.id}:${t.state}:${t.briefVersion}:${t.reviews.length}`, threadId: t.threadId, text: `${LABEL[t.state]}: ${t.title}` });
   }
   return out;
 }
 
-/** Jumlah giliran user di judul tab, dan notifikasi macOS kalau app-nya lagi nggak dilihat. */
+/** Jumlah giliran owner di judul jendela, dan notifikasi macOS kalau app-nya lagi nggak dilihat. */
 export function useAlerts(snapshot: Snapshot | null) {
   const supported = "Notification" in window;
   const [permission, setPermission] = useState(supported ? Notification.permission : "denied");
@@ -23,17 +29,19 @@ export function useAlerts(snapshot: Snapshot | null) {
 
   useEffect(() => {
     if (!snapshot) return;
-    const now = waiting(snapshot);
-    document.title = now.size ? `(${now.size}) Duo Studio` : "Duo Studio";
+    const now = needs(snapshot);
+    document.title = now.length ? `(${now.length}) Duo Studio` : "Duo Studio";
     // Yang udah nunggu sejak halaman dibuka nggak perlu dikabarin lagi.
     if (known.current && permission === "granted" && !document.hasFocus()) {
-      for (const [key, text] of now) {
-        if (known.current.has(key)) continue;
-        const n = new Notification("Duo Studio", { body: text });
-        n.onclick = () => window.focus();
+      for (const n of now) {
+        if (known.current.has(n.key)) continue;
+        new Notification("Duo Studio", { body: n.text }).onclick = () => {
+          window.focus();
+          location.hash = n.threadId;
+        };
       }
     }
-    known.current = new Set(now.keys());
+    known.current = new Set(now.map((n) => n.key));
   }, [snapshot, permission]);
 
   return { canAsk: supported && permission === "default", ask: () => void Notification.requestPermission().then(setPermission) };

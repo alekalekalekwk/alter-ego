@@ -6,8 +6,13 @@ export const ROOT = resolve(import.meta.dirname, "..");
 /** Folder game yang dibaca dan ditulis AI. */
 export const WORKSPACE = resolve(process.env.DUO_WORKSPACE ?? `${ROOT}/workspace`);
 export const DATA = resolve(process.env.DUO_DATA ?? `${ROOT}/data`);
+/** 0 artinya pilih port kosong sendiri. Dipakai app desktop. */
 export const PORT = Number(process.env.PORT ?? 4317);
+export const WEB = process.env.DUO_WEB ?? `${ROOT}/web/dist`;
+/** Program Claude yang dibawa app desktop. Kosong kalau jalan dari source. */
+export const CLAUDE_BIN = process.env.DUO_CLAUDE_BIN;
 mkdirSync(`${DATA}/images`, { recursive: true });
+mkdirSync(`${DATA}/media`, { recursive: true });
 mkdirSync(WORKSPACE, { recursive: true });
 
 export const STUDIO = "Roblox_Studio";
@@ -46,7 +51,7 @@ export const ELEVEN = "elevencreative";
 export function agentEnv(): Record<string, string> {
   return Object.fromEntries(
     Object.entries(process.env).filter(
-      (e): e is [string, string] => e[1] !== undefined && !/^(CLAUDE|ANTHROPIC_|OPENAI_|CODEX_)/.test(e[0]),
+      (e): e is [string, string] => e[1] !== undefined && !/^(CLAUDE|ANTHROPIC_|OPENAI_|CODEX_|ELECTRON_|DUO_)/.test(e[0]),
     ),
   );
 }

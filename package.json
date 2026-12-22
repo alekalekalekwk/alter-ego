@@ -1,26 +1,32 @@
 {
   "name": "duo-studio",
   "private": true,
-  "version": "0.1.0",
+  "version": "0.2.0",
   "type": "module",
   "scripts": {
     "dev": "vite build web --logLevel warn && tsx server/index.ts",
     "check": "tsc --noEmit",
-    "test": "tsx --test server/*.test.ts",
-    "cek-koneksi": "tsx server/cek-koneksi.ts"
+    "test": "DUO_DATA=$(mktemp -d) DUO_WORKSPACE=$(mktemp -d) tsx --test server/*.test.ts",
+    "cek-koneksi": "tsx server/cek-koneksi.ts",
+    "app": "node desktop/build.mjs",
+    "simulasi": "vite build web --logLevel warn && tsx fixtures/sim.ts"
   },
   "dependencies": {
     "@anthropic-ai/claude-agent-sdk": "^0.3.353",
     "react": "^19.3.1",
     "react-dom": "^19.3.1",
     "react-markdown": "^10.1.0",
+    "three": "^0.188.0",
     "zod": "^4.6.7"
   },
   "devDependencies": {
     "@types/node": "^26.6.12",
     "@types/react": "^19.3.4",
     "@types/react-dom": "^19.3.0",
+    "@types/three": "^0.187.0",
     "@vitejs/plugin-react": "^6.3.1",
+    "electron": "^45.8.2",
+    "esbuild": "^0.28.2",
     "tsx": "^4.23.16",
     "typescript": "^7.1.2",
     "vite": "^8.4.5"

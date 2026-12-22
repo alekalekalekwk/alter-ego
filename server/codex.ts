@@ -1,6 +1,8 @@
 import { type ChildProcess, spawn } from "node:child_process";
-import { createInterface } from "node:readline";
 import { WORKSPACE, agentEnv } from "./config.ts";
+import { readLines } from "./lines.ts";
+
+const MAX_MESSAGE = 200 * 1024 * 1024;
 
 export type Json = any; // Pesan JSON-RPC; bentuknya ngikut `codex app-server generate-ts`.
 
@@ -40,12 +42,16 @@ export class CodexServer {
     };
     proc.on("error", (e) => down(e.message));
     proc.on("exit", (code) => down(`kode ${code}`));
-    createInterface({ input: proc.stdout! }).on("line", (line) => {
+    const receive = (line: string) => {
       try {
         this.receive(JSON.parse(line));
       } catch (e) {
         console.error("Pesan Codex nggak kebaca:", e);
       }
+    };
+    readLines(proc.stdout!, MAX_MESSAGE, receive, () => {
+      down("isi chat-nya kegedean buat dibaca");
+      proc.kill();
     });
     await this.send("initialize", {
       clientInfo: { name: "duo_studio", title: "Duo Studio", version: "0.1.0" },

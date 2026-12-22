@@ -1,0 +1,186 @@
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
+import Markdown from "react-markdown";
+import { COORDINATOR, type Decision, type Thread as Topic, type TimelineEvent } from "../../shared.ts";
+import { Composer, quote } from "./Composer.tsx";
+import { Icon } from "./icons.tsx";
+import { Permit } from "./Permit.tsx";
+import { Decide, Revise, TaskBlock, TaskLine } from "./Task.tsx";
+import { Action, Person, useApp } from "./ui.tsx";
+import { post, useEvents } from "./useStudio.ts";
+
+const BUSY = ["done", "cancelled"];
+
+/** Langkah di balik layar yang berurutan digabung jadi satu baris. */
+function group(events: TimelineEvent[]) {
+  const out: TimelineEvent[][] = [];
+  const quiet = (e: TimelineEvent) => e.kind === "tool" || e.kind === "internal";
+  for (const e of events) {
+    const last = out.at(-1);
+    if (quiet(e) && last && quiet(last[0]!)) last.push(e);
+    else out.push([e]);
+  }
+  return out;
+}
+
+export function Thread({ thread, online }: { thread: Topic; online: boolean }) {
+  const { s, open } = useApp();
+  const events = useEvents("threads", thread.id, online);
+  const tasks = s.tasks.filter((t) => t.threadId === thread.id);
+  const focus = tasks.find((t) => !BUSY.includes(t.state));
+  const [expanded, setExpanded] = useState<string | null>(null);
+  const [asking, setAsking] = useState(false);
+  const [revising, setRevising] = useState(false);
+  const [closed, setClosed] = useState<string | null>(null);
+  const permit = s.actions.find((a) => a.threadId === thread.id && (a.status === "pending" || a.status === "checking"));
+  const unsure = s.actions.filter((a) => a.taskId === focus?.id && a.status === "unknown");
+  const decide = focus && (["brief_ready", "result_ready", "reconcile", "failed", "stopped"].includes(focus.state) || (focus.state === "held" && focus.stages.some((x) => x.status === "blocked")));
+
+  // Keputusan baru selalu muncul lagi, walau sebelumnya owner lagi nanya-nanya.
+  const stamp = `${focus?.id}:${focus?.state}:${focus?.briefVersion}`;
+  useEffect(() => setAsking(false), [stamp]);
+  useEffect(() => {
+    const fn = (e: Event) => (e as CustomEvent).detail === focus?.id && setRevising(true);
+    addEventListener("duo-revise", fn);
+    return () => removeEventListener("duo-revise", fn);
+  }, [focus?.id]);
+
+  const box = useRef<HTMLDivElement>(null);
+  const mark = useRef<HTMLDivElement>(null);
+  const [below, setBelow] = useState(false);
+  const pinned = useRef(true);
+  const placed = useRef(false);
+  const toEnd = () => {
+    const el = box.current!;
+    // Kalau ada keputusan, mulai dari judulnya, bukan dari ujung bawah.
+    if (decide && mark.current) el.scrollTop = Math.max(0, mark.current.offsetTop - 12);
+    else el.scrollTop = el.scrollHeight;
+    pinned.current = true;
+    setBelow(false);
+  };
+  useLayoutEffect(() => {
+    if (!events) return;
+    if (!placed.current || pinned.current) toEnd();
+    else setBelow(true);
+    placed.current = true;
+  }, [events?.length, stamp]);
+  // Viewer dan gambar sering baru punya tinggi belakangan. Selama owner belum nge-scroll sendiri, posisinya ikut dirapiin.
+  const end = useRef(toEnd);
+  end.current = toEnd;
+  useEffect(() => {
+    const watch = new ResizeObserver(() => pinned.current && placed.current && end.current());
+    watch.observe(box.current!.firstElementChild!);
+    return () => watch.disconnect();
+  }, []);
+  const onScroll = () => {
+    const el = box.current!;
+    const goal = decide && mark.current ? Math.min(mark.current.offsetTop - 12, el.scrollHeight - el.clientHeight) : el.scrollHeight - el.clientHeight;
+    pinned.current = Math.abs(goal - el.scrollTop) < (decide ? 12 : 90);
+    if (pinned.current) setBelow(false);
+  };
+
+  return (
+    <>
+      <div className="scroll" ref={box} onScroll={onScroll}>
+        <article>
+          {!events && <p className="empty">Memuat obrolan…</p>}
+          {events && group(events).map((g, i, all) => {
+            const e = g[0]!;
+            if (e.kind === "task") {
+              const t = tasks.find((x) => x.id === e.text);
+              if (!t || t === focus) return null;
+              return expanded === t.id ? <TaskBlock key={e.id} task={t} /> : <TaskLine key={e.id} task={t} onOpen={() => setExpanded(t.id)} />;
+            }
+            const prev = all[i - 1]?.at(-1);
+            return <Entry key={e.id} events={g} same={prev?.lane === e.lane && ["message", "image"].includes(prev.kind)} thread={thread} onBranch={open} />;
+          })}
+          {s.chat?.threadId === thread.id && <div className="thinking"><Person id={s.chat.lane} note={s.chat.lane === COORDINATOR ? "lagi mikir" : "lagi bantu ChatGPT ngejawab"} /></div>}
+          <div ref={mark} />
+          {focus && <TaskBlock key={focus.id} task={focus} />}
+        </article>
+      </div>
+      <footer>
+        {below && <button type="button" className="newer" onClick={toEnd}>Hasil baru <Icon name="down" /></button>}
+        {permit && (
+          <section className="decide permitbar" aria-label="Izin yang nunggu">
+            <h2>Ada satu izin yang nunggu</h2>
+            <div className="row"><p>{permit.claim?.summary ?? permit.tool}</p><button type="button" className="primary" onClick={() => setClosed(null)}>Lihat izin</button></div>
+          </section>
+        )}
+        {decide && !asking && !permit ? <Decide task={focus} unsure={unsure} onAsk={() => setAsking(true)} /> : (
+          <>
+            {decide && <button type="button" className="back" onClick={() => setAsking(false)}>Balik ke keputusan</button>}
+            <Composer key={thread.id} threadId={thread.id} focus={asking} />
+          </>
+        )}
+      </footer>
+      {permit && closed !== permit.id && <Permit key={permit.id} item={permit} onClose={() => setClosed(permit.id)} />}
+      {revising && focus && <Revise task={focus} onClose={() => setRevising(false)} />}
+    </>
+  );
+}
+
+function Entry({ events, same, thread, onBranch }: { events: TimelineEvent[]; same: boolean; thread: Topic; onBranch: (id: string) => void }) {
+  const { s, panel, act } = useApp();
+  const e = events[0]!;
+  const name = (id: string) => s.roles.find((r) => r.id === id)?.name ?? id;
+  if (e.kind === "tool" || e.kind === "internal") {
+    const asked = [...new Set(events.filter((x) => x.kind === "internal" && x.lane !== COORDINATOR).map((x) => name(x.lane)))];
+    const steps = events.filter((x) => x.kind === "tool").length;
+    return (
+      <details className="behind">
+        <summary>{[asked.length && `ChatGPT nanya ${asked.join(" dan ")}`, steps && `${steps} langkah baca`].filter(Boolean).join(", ") || "Di balik layar"}</summary>
+        {events.map((x) => (x.kind === "tool" ? <p key={x.id} className="step">{x.text}</p> : <div key={x.id}><Person id={x.lane} /><Markdown>{x.text}</Markdown></div>))}
+      </details>
+    );
+  }
+  if (e.lane === "app") return e.kind === "error" ? <p className="problem" role="alert">{e.text}</p> : <p className="note">{e.text}</p>;
+  if (e.kind === "decision") {
+    const d = s.decisions.find((x) => x.id === e.text);
+    return d ? <DecisionCard d={d} /> : null;
+  }
+  if (e.kind === "art_direction") {
+    return (
+      <div className="box">
+        <h3>Usulan arah visual</h3>
+        <p>Isinya belum dipakai. Bandingin dulu sama yang sekarang.</p>
+        <button type="button" onClick={async () => {
+          if (await act(() => post("visual/propose", { text: e.text, from: name(e.lane), reason: `Dari obrolan "${thread.title}"` }))) panel({ kind: "context" });
+        }}>Lihat perubahan</button>
+      </div>
+    );
+  }
+  const text = e.kind === "proposal" ? (JSON.parse(e.text) as { request: string }).request : e.text;
+  const mine = e.lane === "lu";
+  return (
+    <div className={`entry ${mine ? "mine" : ""} ${same ? "same" : ""}`}>
+      {!mine && !same && <Person id={e.lane} />}
+      <div className="body">
+        {e.kind === "image" ? <a href={`/images/${text}`} target="_blank" rel="noreferrer"><img src={`/images/${text}`} alt={mine ? "Gambar dari owner" : `Gambar dari ${name(e.lane)}`} /></a> : <Markdown>{text}</Markdown>}
+      </div>
+      {e.kind !== "image" && (
+        <div className="acts">
+          <button type="button" onClick={() => quote(thread.id, text)}>Balas</button>
+          <Action run={() => post(`threads/${thread.id}/task`, { eventId: e.id })}>Jadikan task</Action>
+          <Action run={() => post("decisions", { threadId: thread.id, text: text.slice(0, 2000), project: false, source: `Pesan ${mine ? "owner" : name(e.lane)}` })}>Kunci keputusan</Action>
+          <Action run={async () => onBranch((await post<{ threadId: string }>(`threads/${thread.id}/branch`, { eventId: e.id })).threadId)}>Cabangkan</Action>
+        </div>
+      )}
+    </div>
+  );
+}
+
+export function DecisionCard({ d }: { d: Decision }) {
+  const set = (status: "locked" | "released") => () => post(`decisions/${d.id}`, { status });
+  return (
+    <div className={`box decision ${d.status}`}>
+      <h3>{d.status === "proposed" ? "Kunci keputusan ini?" : d.status === "locked" ? "Keputusan dikunci" : "Keputusan dilepas"}</h3>
+      <p>{d.text}</p>
+      <div className="row">
+        <small>{d.source}, {d.project ? "buat semua topik" : `buat ${d.topic ?? "obrolan ini"}`}</small>
+        {d.status !== "released" && <Action run={set("released")}>{d.status === "proposed" ? "Abaikan" : "Lepas"}</Action>}
+        {d.status !== "locked" && <Action run={set("locked")}>Kunci</Action>}
+      </div>
+    </div>
+  );
+}
+

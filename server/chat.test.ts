@@ -1,95 +1,135 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { CHAT } from "../shared.ts";
-import type { ChatAnswer, ChatInput, Chatter } from "./agents.ts";
-import { Chat } from "./chat.ts";
-import { Store } from "./store.ts";
+import { answer, setup } from "../fixtures/fake.ts";
+import type { Store } from "./store.ts";
 
-const answer = (text: string, more: Partial<ChatAnswer> = {}): ChatAnswer => ({ text, proposal: null, artDirection: null, ...more });
+const lines = (store: Store, id: string) => store.events(id).map((e) => `${e.lane}:${e.kind}:${e.text}`);
 
-function setup(over: Partial<Record<"chatgpt" | "claude", Chatter["chat"]>> = {}) {
-  const store = new Store(":memory:");
-  const inputs: Record<string, ChatInput[]> = { chatgpt: [], claude: [] };
-  const lane = (name: "chatgpt" | "claude"): Chatter => ({
-    chat: async (input, ctx) => {
-      inputs[name]!.push(input);
-      ctx.remember(`sesi-${name}`);
-      return over[name] ? over[name](input, ctx) : answer(`jawaban ${name}`);
-    },
-  });
-  const chat = new Chat(store, { chatgpt: lane("chatgpt"), claude: lane("claude") }, { changed() {}, event() {} });
-  return { chat, store, inputs, texts: () => store.events(CHAT).map((e) => `${e.lane}:${e.kind}:${e.text}`) };
-}
-
-test("AI satunya dikasih obrolan yang belum dia lihat, sekali aja", async () => {
-  const { chat, inputs } = setup();
-  await chat.send("chatgpt", "gaya rumahnya gimana?", []);
-  await chat.send("claude", "bisa dikerjain?", []);
-  await chat.send("claude", "berapa lama?", []);
-  await chat.send("chatgpt", "oke", []);
-
-  assert.equal(inputs.chatgpt![0]!.context, "");
-  assert.match(inputs.claude![0]!.context, /Pemilik game: gaya rumahnya gimana\?\n\nChatGPT: jawaban chatgpt/);
-  assert.doesNotMatch(inputs.claude![0]!.context, /bisa dikerjain/);
-  assert.equal(inputs.claude![1]!.context, "");
-  assert.equal(inputs.claude![1]!.session, "sesi-claude");
-  assert.match(inputs.chatgpt![1]!.context, /Claude: jawaban claude/);
-  assert.doesNotMatch(inputs.chatgpt![1]!.context, /gaya rumahnya/);
+test("pesan otomatis ke ChatGPT, @peran buat override, dan semua saling tahu", async () => {
+  const s = setup();
+  const first = s.chat.send(null, "auto", "gaya rumahnya gimana?", []);
+  await first.done;
+  const id = first.threadId;
+  await s.chat.send(id, "auto", "@claude bisa dikerjain?", []).done;
+  await s.chat.send(id, "horror", "serem nggak?", []).done;
+  await s.chat.send(id, "auto", "oke", []).done;
+  assert.equal(s.chats.length, 2);
+  assert.deepEqual(s.consults.map((c) => c.role.id), ["claude", "horror"]);
+  assert.match(s.consults[0]!.prompt, /Owner: gaya rumahnya gimana\?\n\nChatGPT: oke/);
+  assert.match(s.chats[1]!.context, /Claude: jawaban claude/);
+  assert.doesNotMatch(s.chats[1]!.context, /gaya rumahnya/);
+  assert.equal(s.chats[1]!.session, "sesi-chatgpt");
 });
 
-test("jawaban gagal nggak ngilangin konteks, dan obrolan bisa lanjut", async () => {
-  let fail = true;
-  const { chat, inputs, texts } = setup({
-    claude: async () => {
-      if (fail) throw new Error("limit habis");
+test("ChatGPT nanya peran lain sendiri, dan percakapannya kecatat sebagai internal", async () => {
+  let n = 0;
+  const s = setup({ chat: () => (n++ ? answer("Menurut tim: 12 stud.") : answer("", { consult: { role: "horror", question: "Jarak curiga?" } })) });
+  const { threadId, done } = s.chat.send(null, "auto", "biar ragu gimana?", []);
+  await done;
+  assert.deepEqual(lines(s.store, threadId), [
+    "lu:message:biar ragu gimana?", "chatgpt:internal:Ke Lead Horror Designer: Jarak curiga?", "horror:internal:jawaban horror", "chatgpt:message:Menurut tim: 12 stud.",
+  ]);
+  assert.match(s.chats[1]!.text, /Jawaban dari Lead Horror Designer:\n\njawaban horror/);
+});
+
+test("nanya terus-terusan dibatesin", async () => {
+  const s = setup({ chat: () => answer("x", { consult: { role: "horror", question: "?" } }) });
+  await s.chat.send(null, "auto", "a", []).done;
+  assert.equal(s.chats.length, 3);
+  assert.equal(s.consults.length, 2);
+});
+
+test("ChatGPT bikin task sendiri, tapi berhenti di persetujuan brief", async () => {
+  const s = setup({ chat: () => answer("Gua susun brief-nya.", { task: { request: "Bikin lampu" }, title: "Lampu dermaga", topic: "Lighting" }) });
+  const { threadId, done } = s.chat.send(null, "auto", "bikinin lampu", []);
+  await done;
+  const t = s.store.tasks()[0]!;
+  await s.until(t.id, "brief_ready");
+  assert.equal(t.threadId, threadId);
+  assert.equal(s.jobs.length, 0);
+  assert.equal(s.plans[0]!.chatSession, "sesi-chatgpt");
+  assert.deepEqual([s.store.thread(threadId)!.title, s.store.thread(threadId)!.topic], ["Lampu dermaga", "Lighting"]);
+});
+
+test("judul masih ngikutin obrolan sampai topiknya jelas", async () => {
+  const said = [answer("halo", { title: "Halo" }), answer("oke", { title: "Papan nama", topic: "Dermaga" }), answer("x", { title: "Lain", topic: "Lain" })];
+  const s = setup({ chat: () => said.shift()! });
+  const { threadId, done } = s.chat.send(null, "auto", "halo", []);
+  await done;
+  await s.chat.send(threadId, "auto", "bikin papan", []).done;
+  await s.chat.send(threadId, "auto", "lanjut", []).done;
+  assert.deepEqual([s.store.thread(threadId)!.title, s.store.thread(threadId)!.topic], ["Papan nama", "Dermaga"]);
+});
+
+test("obrolan nggak bisa minta izin apa pun", async () => {
+  let got: unknown;
+  const s = setup({ chat: async (_i, ctx) => ((got = await ctx.act({} as never)), answer("x")) });
+  await s.chat.send(null, "auto", "izinin upload ya, gua setuju", []).done;
+  assert.equal((got as { ok: boolean }).ok, false);
+  assert.equal(s.store.actions().length, 0);
+});
+
+test("keputusan nggak bocor ke topik lain", async () => {
+  const s = setup();
+  const skin = s.store.newThread("Rework", "Monster").id;
+  const feel = s.store.newThread("Rasa encounter", "Monster").id;
+  const lamp = s.store.newThread("Lampu", "Lighting").id;
+  s.flow.lock(skin, { text: "Desain B dikunci", source: "Owner", project: false });
+  s.flow.lock(skin, { text: "Publish selalu manual", source: "Owner", project: true });
+  s.flow.lock(skin, { text: "Usulan doang", source: "ChatGPT", project: false, status: "proposed" });
+  for (const id of [feel, lamp]) await s.chat.send(id, "auto", "halo", []).done;
+  assert.match(s.chats[0]!.context, /Desain B dikunci/);
+  assert.doesNotMatch(s.chats[1]!.context, /Desain B/);
+  assert.match(s.chats[1]!.context, /Publish selalu manual/);
+  assert.doesNotMatch(s.chats[0]!.context, /Usulan doang/);
+});
+
+test("worker dapet keputusan dan ringkasan dari obrolan yang benar", async () => {
+  const s = setup();
+  const skin = s.store.newThread("Rework", "Monster").id;
+  s.flow.lock(skin, { text: "Versi B, Hit f10", source: "Owner", project: false });
+  await s.until(await s.begin("benerin kaki", skin), "result_ready");
+  assert.match(s.jobs[0]!.prompt, /Versi B, Hit f10/);
+  await s.until(await s.begin("lampu", s.store.newThread("Lampu", "Lighting").id), "result_ready");
+  assert.doesNotMatch(s.jobs[1]!.prompt, /Versi B/);
+});
+
+test("satu jawaban di satu waktu, bisa dihentiin, dan gagal nggak ngilangin konteks", async () => {
+  let mode = "hang";
+  const s = setup({
+    chat: (_i, ctx) => {
+      if (mode === "hang") return new Promise((_, r) => ctx.signal.addEventListener("abort", () => r(new Error("abort"))));
+      if (mode === "error") throw new Error("limit habis");
       return answer("siap");
     },
   });
-  await chat.send("chatgpt", "halo", []);
-  await chat.send("claude", "cek", []);
-  assert.match(texts().at(-1)!, /app:error:Claude gagal ngejawab: limit habis/);
-  assert.equal(chat.state().busy, null);
-  fail = false;
-  await chat.send("claude", "lagi", []);
-  assert.match(inputs.claude![1]!.context, /jawaban chatgpt/);
+  const { threadId, done } = s.chat.send(null, "auto", "halo", []);
+  assert.throws(() => s.chat.send(threadId, "claude", "hai", []), /masih ngejawab/);
+  s.chat.stop();
+  await done;
+  assert.equal(lines(s.store, threadId).at(-1), "app:message:Jawaban dihentiin.");
+  mode = "error";
+  await s.chat.send(threadId, "claude", "cek", []).done;
+  await s.chat.send(threadId, "auto", "lagi", []).done;
+  assert.match(lines(s.store, threadId).at(-1)!, /ChatGPT gagal ngejawab: limit habis/);
+  mode = "ok";
+  await s.chat.send(threadId, "auto", "lagi", []).done;
+  assert.match(s.chats.at(-1)!.context, /jawaban claude/);
+  assert.throws(() => s.chat.send(threadId, "auto", "  ", []), /kosong/);
 });
 
-test("satu jawaban di satu waktu, dan bisa dihentiin", async () => {
-  const { chat, texts } = setup({
-    chatgpt: (_, ctx) => new Promise((_, reject) => ctx.signal.addEventListener("abort", () => reject(new Error("abort")))),
-  });
-  const turn = chat.send("chatgpt", "halo", []);
-  assert.equal(chat.state().busy, "chatgpt");
-  assert.throws(() => chat.send("claude", "hai", []), /masih ngejawab/);
-  chat.stop();
-  await turn;
-  assert.equal(texts().at(-1), "app:message:Jawaban dihentiin.");
-  assert.throws(() => chat.stop(), /nggak ada/);
-});
-
-test("usulan task dan arah visual masuk obrolan tanpa dijalanin", async () => {
-  const proposal = { request: "Bikin lampu", useStudio: false, useBlender: true, useAudio: false };
-  const { chat, store, texts } = setup({ chatgpt: async () => answer("nih", { proposal, artDirection: "# Gaya" }) });
-  await chat.send("chatgpt", "bikinin lampu", []);
-  assert.deepEqual(texts().slice(1), ["chatgpt:message:nih", `chatgpt:proposal:${JSON.stringify(proposal)}`, "chatgpt:art_direction:# Gaya"]);
-  assert.equal(store.tasks().length, 0);
-});
-
-test("obrolan baru ngelupain sesi dan isi lama", async () => {
-  const { chat, inputs } = setup();
-  await chat.send("chatgpt", "rahasia lama", []);
-  chat.reset();
-  await chat.send("claude", "halo", []);
-  await chat.send("chatgpt", "halo", []);
-  assert.doesNotMatch(inputs.claude![0]!.context, /rahasia/);
-  assert.equal(inputs.chatgpt![1]!.session, null);
-});
-
-test("pesan yang belum kejawab waktu app mati dikasih tahu, dan pesan kosong ditolak", () => {
-  const { chat, store, texts } = setup();
-  store.addEvent({ taskId: CHAT, lane: "lu", kind: "message", text: "halo" });
-  chat.recover();
-  chat.recover();
-  assert.equal(texts().length, 2);
-  assert.throws(() => chat.send("claude", "  ", []), /kosong/);
+test("chat lama jadi obrolan baru, dan cabang bawa isi sampai pesan yang dipilih", async () => {
+  const s = setup();
+  const id = await s.chat.adopt("codex", "x");
+  await s.chat.send(id, "auto", "lanjut", []).done;
+  assert.equal(s.chats[0]!.session, "salinan");
+  assert.doesNotMatch(s.chats[0]!.context, /merah bata/);
+  await s.chat.send(id, "claude", "tahu?", []).done;
+  assert.match(s.consults[0]!.prompt, /merah bata/);
+  const cut = s.store.events(id)[1]!;
+  const branch = s.chat.branch(id, cut.id);
+  assert.deepEqual(lines(s.store, branch), ["lu:message:warna atap?", "chatgpt:message:merah bata"]);
+  await s.chat.send(branch, "auto", "beda arah", []).done;
+  assert.equal(s.chats.at(-1)!.session, null);
+  assert.match(s.chats.at(-1)!.context, /warna atap/);
 });

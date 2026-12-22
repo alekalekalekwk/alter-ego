@@ -1,60 +1,86 @@
-import type { Asker, Brief, Craft, Proposal, Review, Task } from "../shared.ts";
-
-/** Brief plus perubahan dari user, buat dibaca Claude dan ChatGPT dengan isi yang sama. */
-export function agreedBrief(task: Task): string {
-  const notes = (task.ownerNotes ?? []).map((n) => `- ${n}`).join("\n");
-  return `${JSON.stringify(task.brief, null, 2)}${
-    notes ? `\n\nPerubahan dari pemilik game setelah brief disetujui. Kalau beda sama brief, ini yang berlaku:\n\n${notes}` : ""
-  }`;
-}
+import type { Brief, ChatLine, Clip, OldChat, Provider, Review, Role, RoleStatus, Stage, Task, Usage } from "../shared.ts";
+import type { ActRequest, Answer } from "./ledger.ts";
 
 export type Log = (kind: "message" | "tool" | "image" | "audio", text: string) => void;
-
-export interface Answer {
-  ok: boolean;
-  /** Alasan atau arahan dari user waktu nolak. */
-  note?: string;
-}
-
-export type Ask = (
-  task: Task,
-  lane: Asker,
-  request: { tool: string; input: Record<string, unknown>; note?: string; onceOnly?: boolean },
-  signal: AbortSignal,
-) => Promise<Answer>;
 
 export interface RunContext {
   signal: AbortSignal;
   log: Log;
-  /** Simpan id percakapan secepatnya, supaya bisa dilanjutin walau turn-nya gagal. */
+  /** Simpan id percakapan secepatnya, supaya bisa dilanjutin walau gilirannya gagal. */
   remember: (id: string) => void;
+  usage: (u: Usage, mode: "add" | "set") => void;
+  /** Minta izin owner buat satu aksi. Di obrolan selalu ditolak. */
+  act: (req: ActRequest) => Promise<Answer>;
+  /** Catat hasil aksi yang udah diizinin. */
+  done: (callId: string, ok: boolean, result: string) => void;
+}
+
+export interface Job {
+  task: Task;
+  stage: Stage;
+  role: Role;
+  /** Paket serah terima lengkap. */
+  prompt: string;
+  images: string[];
+}
+
+export interface Outcome {
+  report: string;
+  /** Path relatif dari folder project. */
+  files: string[];
+  clips: Clip[];
+}
+
+export interface ConsultInput {
+  role: Role;
+  prompt: string;
+  images: string[];
+  session: string | null;
+}
+
+export interface Worker {
+  work(job: Job, ctx: RunContext): Promise<Outcome>;
+  consult(input: ConsultInput, ctx: RunContext): Promise<string>;
+  /** Cek konektor beneran, tanpa manggil model. */
+  status(role: Role): Promise<Omit<RoleStatus, "at">>;
+  oldChats(): Promise<OldChat[]>;
+  adopt(id: string, role: Role): Promise<{ session: string; title: string; lines: ChatLine[] }>;
 }
 
 export interface ChatInput {
   text: string;
   images: string[];
-  /** Kejadian yang belum diketahui AI ini. */
   context: string;
   session: string | null;
 }
 
 export interface ChatAnswer {
-  /** Kosong kalau jawabannya udah dikirim lewat ctx.log. */
-  text: string;
-  proposal: Proposal | null;
-  artDirection: string | null;
+  reply: string;
+  title: string | null;
+  topic: string | null;
+  consult: { role: string; question: string } | null;
+  task: { request: string } | null;
+  decisions: { text: string; project: boolean }[];
+  art_direction: string | null;
 }
 
-export interface Chatter {
+export interface PlanInput {
+  request: string;
+  context: string;
+  images: string[];
+  /** Sesi obrolan yang disalin, supaya ingatannya ikut. */
+  chatSession: string | null;
+  /** Alasan rencana sebelumnya ditolak app. */
+  problems: string[];
+}
+
+export interface Coordinator {
   chat(input: ChatInput, ctx: RunContext): Promise<ChatAnswer>;
+  plan(task: Task, input: PlanInput, ctx: RunContext): Promise<Brief>;
+  review(task: Task, stage: Stage, prompt: string, ctx: RunContext): Promise<Omit<Review, "stage" | "attempt" | "at" | "selfReview">>;
 }
 
-export interface Director {
-  brief(task: Task, ctx: RunContext): Promise<Brief>;
-  craft(task: Task, ctx: RunContext): Promise<Craft>;
-  review(task: Task, ctx: RunContext): Promise<Review>;
-}
-
-export interface Builder {
-  build(task: Task, ctx: RunContext): Promise<string>;
+export interface Agents {
+  coordinator: Coordinator;
+  workers: Record<Provider, Worker>;
 }

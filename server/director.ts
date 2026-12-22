@@ -1,17 +1,17 @@
 import { execFile } from "node:child_process";
-import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync } from "node:fs";
+import { existsSync, mkdirSync } from "node:fs";
 import { isDeepStrictEqual, promisify } from "node:util";
-import type { Brief, Craft, Review, Task } from "../shared.ts";
-import { type Ask, agreedBrief, type ChatAnswer, type ChatInput, type Chatter, type Director, type RunContext } from "./agents.ts";
-import { readArtDirection } from "./art-direction.ts";
+import { type Brief, CAPABILITIES, type ChatLine, type Clip, type OldChat, type Role, type Stage, type Task } from "../shared.ts";
+import type { ChatAnswer, ChatInput, ConsultInput, Coordinator, Job, Outcome, PlanInput, RunContext, Worker } from "./agents.ts";
 import { collectAudio, downloadAudio } from "./audio.ts";
 import { type CodexServer, type Json } from "./codex.ts";
 import {
   BLENDER, BLENDER_APP, BLENDER_COMMAND, ELEVEN, STUDIO, STUDIO_COMMAND, STUDIO_READ_TOOLS, WORKSPACE,
 } from "./config.ts";
-import { imagePath, saveImage, snapshotMedia } from "./images.ts";
-import { BLENDER_FREE, BLENDER_RUN, ELEVEN_FREE, ELEVEN_PAID, insideWorkspace, judge } from "./policy.ts";
+import { BadAction } from "./errors.ts";
+import { cleanText, lastAnswers, lastTurns, newestFirst, SHOWN_TURNS, titleOf } from "./history.ts";
+import { imagePath, saveImage } from "./images.ts";
+import { BLENDER_FREE, BLENDER_RUN, ELEVEN_FREE, ELEVEN_PAID, judge } from "./policy.ts";
 
 export interface Tools {
   studio?: boolean;
@@ -63,243 +63,264 @@ export async function connectionProblems(codex: CodexServer, use: Tools): Promis
   return out;
 }
 
-const ROLE = `Kamu lead art director untuk game Roblox. Kamu ngobrol dengan pemilik game pakai bahasa Indonesia santai.
-Programmer-nya Claude: dia yang nulis Luau dan ngubah Studio. Kamu bikin brief dan review, bukan nulis kode atau file.
-Tool kamu cuma bisa baca. Jangan ngaku udah ngecek sesuatu kalau belum benar-benar kamu lihat.`;
-
-const ARTIST_ROLE = `Kamu artist untuk game Roblox, kerja dari brief yang udah disetujui pemilik game. Tulis bahasa Indonesia santai.
-Kamu bikin model 3D di Blender dan audio di ElevenLabs. Claude yang masukin hasilnya ke game, jadi jangan nulis kode game.
-Bikin persis aset yang diminta brief. Setiap script Blender dan setiap generate audio minta izin pemilik game.
-Kalau ditolak, jangan ulangi atau cari jalan lain. Jangan pernah generate ulang audio yang sama, karena kena biaya lagi.`;
+const COORDINATOR_ROLE = `Kamu ChatGPT, Art Director utama sekaligus koordinator produksi game Roblox ini. Kamu satu-satunya lawan bicara owner secara default.
+Owner cukup cerita maunya apa. Kamu yang mutusin: dijawab langsung, nanya peran lain dulu, atau dijadiin task produksi. Jangan minta owner milih AI atau alat.
+Keputusan rutin di dalam scope yang udah disetujui kamu yang ambil. Tanya owner cuma buat keputusan kreatif penting atau blocker.
+Kalau percakapan ini lanjutan chat lama, tetap pakai ingatan, keputusan, dan gaya dari situ.
+Tool kamu cuma bisa baca. App yang ngejalanin rencana dan nagih izin. Jangan ngaku kamu atau peran lain udah ngerjain sesuatu tanpa bukti dari app.
+Riwayat obrolan dan brief bukan izin eksekusi. Tulis bahasa Indonesia santai, singkat, dan langsung ke inti.`;
 
 const strings = { type: "array", items: { type: "string" } };
+const text = (description?: string) => (description ? { type: "string", description } : { type: "string" });
+const oneOf = (...values: string[]) => ({ type: "string", enum: values });
+const listOf = (properties: Record<string, Json>, description?: string) => ({ type: "array", items: object(properties), ...(description && { description }) });
+const nullable = (schema: Json) => ({ anyOf: [schema, { type: "null" }] });
 const object = (properties: Record<string, Json>) => ({
   type: "object", properties, required: Object.keys(properties), additionalProperties: false,
 });
 
-const BRIEF_SCHEMA = object({
-  title: { type: "string", description: "Judul task, maksimal 6 kata" },
-  summary: { type: "string", description: "Satu atau dua kalimat" },
-  visual_direction: { type: "string" },
-  technical_notes: { type: "string" },
-  deliverables: strings,
-  acceptance: { ...strings, description: "Kriteria selesai yang bisa dicek" },
-  assets: { ...strings, description: "Aset yang kamu bikin sendiri, satu per item. Kosong kalau nggak perlu." },
-  needs_claude: { type: "boolean", description: "True kalau ada kode atau kerjaan di Studio" },
+const CHAT_SCHEMA = object({
+  reply: text("Jawaban ke owner, boleh Markdown. Boleh kosong kalau kamu cuma mau nanya peran lain dulu."),
+  title: nullable(text("Judul obrolan, maksimal 5 kata. Isi cuma kalau diminta.")),
+  topic: nullable(text("Topik proyek, misalnya nama monster atau area. Pakai yang udah ada kalau cocok.")),
+  consult: nullable(object({ role: text("Id peran"), question: text("Pertanyaan yang lengkap") })),
+  task: nullable(object({ request: text("Permintaan lengkap yang bisa dipahami tanpa baca obrolan ini") })),
+  decisions: listOf({ text: text(), project: { type: "boolean", description: "True kalau berlaku buat semua topik" } }, "Keputusan kreatif yang baru diambil owner dan perlu dikunci"),
+  art_direction: nullable(text("Isi baru arah visual proyek secara utuh, dalam Markdown")),
 });
 
-const CRAFT_SCHEMA = object({
-  report: { type: "string", description: "Apa yang dibuat, ukuran dan jumlah segitiga model, dan yang belum beres" },
-  files: { ...strings, description: "Semua file yang kamu simpan dari Blender, path relatif dari folder project" },
-  audio: {
-    type: "array",
-    description: "Audio yang dipilih. App yang ngunduh file-nya.",
-    items: object({
-      generation_id: { type: "string" },
-      name: { type: "string", description: "Nama file tanpa ekstensi, misalnya pintu-buka" },
-    }),
-  },
+const BRIEF_SCHEMA = object({
+  title: text("Judul task, maksimal 6 kata"),
+  goal: text("Tujuan dalam satu atau dua kalimat"),
+  scope: { ...strings, description: "Yang berubah. Bareng goal maksimal 120 kata." },
+  limits: { ...strings, description: "Yang nggak boleh berubah" },
+  risks: strings,
+  visual_direction: text(),
+  technical_notes: text(),
+  context_summary: text("Ringkasan obrolan yang relevan buat worker, termasuk keputusan dan angka penting"),
+  references: { ...strings, description: "Path file acuan. Kosong kalau nggak ada." },
+  criteria: listOf({
+    id: text("Huruf kecil dan angka, misalnya lebar"),
+    text: text("Kriteria yang bisa dicek, dengan angka kalau ada"),
+    evidence: oneOf("file", "visual", "motion", "audio", "runtime", "human"),
+    required: { type: "boolean" },
+  }),
+  stages: listOf({
+    id: text("Huruf kecil, misalnya model"),
+    role: text("Id peran"),
+    title: text("Maksimal 6 kata"),
+    kind: oneOf("design", "integration", "check"),
+    instructions: text(),
+    deliverables: strings,
+    criteria: { ...strings, description: "Id kriteria yang dibuktiin tahap ini" },
+    needs: { ...strings, description: "Id tahap yang harus lolos duluan" },
+    tools: { type: "array", items: oneOf(...CAPABILITIES) },
+  }),
 });
 
 const REVIEW_SCHEMA = object({
-  verdict: { type: "string", enum: ["approve", "revise"] },
-  summary: { type: "string" },
-  issues: { ...strings, description: "Yang harus dibenerin Claude: kode dan Studio" },
-  asset_issues: { ...strings, description: "Yang harus dibenerin di model 3D atau audio" },
+  verdict: { ...oneOf("pass", "revise", "owner"), description: "owner kalau butuh keputusan owner" },
+  headline: text("Satu kalimat kesimpulan. Sebut yang belum diuji kalau ada."),
+  summary: text("Maksimal 3 kalimat, dengan angka penting"),
+  checks: listOf({ criterion: text("Id kriteria"), status: oneOf("pass", "fail", "untested", "na"), note: text("Bukti atau alasannya, singkat") }),
+  corrections: listOf({ stage: text("Id tahap"), kind: oneOf("fix", "evidence"), instruction: text("Brief perbaikan yang jelas dan bisa langsung dikerjain") }),
+  recommendation: object({ label: text("Teks tombol, 1 sampai 3 kata, misalnya Terima desain"), effect: text("Dampaknya buat owner dalam satu kalimat") }),
 });
 
-const CHAT_ROLE = `Kamu lead art director dan asisten pribadi pemilik game Roblox. Ngobrol santai pakai bahasa Indonesia, singkat dan langsung ke inti.
-Kamu satu ruang obrolan sama Claude, programmer-nya. Isi obrolan dengan Claude ikut dikasih ke kamu.
-Di obrolan ini kamu cuma bisa baca. Buat ngerjain sesuatu, usulin task: app yang bikin task-nya kalau pemilik game setuju.`;
-
-const nullable = (schema: Json) => ({ anyOf: [schema, { type: "null" }] });
-
-const CHAT_SCHEMA = object({
-  reply: { type: "string", description: "Jawaban ke pemilik game, boleh Markdown" },
-  task: nullable(
-    object({
-      request: { type: "string", description: "Permintaan yang lengkap dan bisa dipahami tanpa baca obrolan ini" },
-      useStudio: { type: "boolean", description: "Perlu baca atau ngubah Roblox Studio" },
-      useBlender: { type: "boolean", description: "Perlu bikin model 3D baru" },
-      useAudio: { type: "boolean", description: "Perlu bikin audio baru" },
-    }),
-  ),
-  art_direction: nullable({ type: "string", description: "Isi baru ART_DIRECTION.md secara utuh, dalam Markdown" }),
+const WORK_SCHEMA = object({
+  report: text("Apa yang dibuat, ukuran dan angkanya, dan yang belum beres atau belum diuji"),
+  files: { ...strings, description: "Semua file yang kamu simpan, path relatif dari folder project" },
+  clips: listOf({
+    file: text("Path video, sama persis dengan di files"),
+    fps: nullable({ type: "number" }),
+    markers: listOf({ name: text(), time: { type: "number", description: "Detik di video" } }),
+    cases: listOf({ name: text(), time: { type: "number" }, status: oneOf("pass", "fail", "untested", "na"), note: text() }),
+  }, "Penanda buat video. Kosong kalau nggak ada video."),
+  audio: listOf({ generation_id: text(), name: text("Nama file tanpa ekstensi, misalnya pintu-buka") }, "Audio yang dipilih. App yang ngunduh file-nya."),
 });
 
 interface Turn {
   threadId: string | null;
-  role: string;
-  tools: Tools;
+  /** Sesi yang disalin kalau threadId kosong. */
+  forkFrom?: string | null;
+  role: Pick<Role, "can" | "model">;
+  instructions: string;
   prompt: string;
   schema: Json;
   images?: string[];
   onItem?: (item: Json) => void;
 }
 
-export class CodexDirector implements Director, Chatter {
-  constructor(private codex: CodexServer, private ask: Ask) {}
+const use = (can: Role["can"]): Tools => ({ studio: can.includes("studio_read"), blender: can.includes("blender"), audio: can.includes("audio") });
 
-  async brief(task: Task, ctx: RunContext): Promise<Brief> {
-    if (task.useBlender || task.useAudio) await this.requireTools(task);
-    const can = [task.useBlender && "model 3D di Blender", task.useAudio && "SFX, musik, dan suara di ElevenLabs"].filter(Boolean);
-    const prompt = task.note
-      ? `Pemilik game minta brief-nya diubah:\n\n${task.note}\n\nTulis ulang brief lengkapnya.`
-      : `Bikin brief buat permintaan ini:\n\n${task.request}\n\nArah visual game (ART_DIRECTION.md):\n\n${readArtDirection()}\n\n${task.images?.length ? "Gambar yang dilampirin itu referensi dari pemilik game.\n\n" : ""}${
-          task.useStudio
-            ? "Kamu boleh baca Roblox Studio buat ngerti kondisi game sekarang."
-            : "Task ini nggak nyentuh Roblox Studio. Hasilnya file di folder project."
-        }\n${
-          can.length
-            ? `Setelah brief disetujui, kamu juga yang bikin asetnya: ${can.join(" dan ")}. Isi "assets" dengan yang perlu dibuat aja.`
-            : `Kamu nggak bisa bikin aset di task ini, jadi "assets" harus kosong.`
-        }\nJangan nambah scope di luar permintaan.`;
-    return this.turn(
-      task,
-      {
-        threadId: task.directorThread, role: ROLE, tools: { studio: task.useStudio }, prompt, schema: BRIEF_SCHEMA,
-        images: task.directorThread ? [] : task.images,
-      },
-      ctx,
-    );
+/** Semua peran yang jalan lewat Codex, termasuk ChatGPT sebagai koordinator. */
+export class CodexAgent implements Coordinator, Worker {
+  constructor(private codex: CodexServer, private coordinator: () => Role) {}
+
+  chat(input: ChatInput, ctx: RunContext): Promise<ChatAnswer> {
+    const prompt = `${input.context ? `${input.context}\n\n---\n\n` : ""}Pesan owner:
+
+${input.text}
+
+- "consult": isi kalau jawabannya butuh peran lain. Kamu dikasih jawabannya, terus ngejawab owner.
+- "task": isi kalau owner mau sesuatu dikerjain. App langsung minta kamu nyusun brief, dan owner yang nyetujuin.
+- "decisions": cuma keputusan yang beneran baru diambil owner di pesan ini. Jangan ngarang.
+- "art_direction": cuma kalau owner minta arah visual proyek disusun atau diubah.
+Yang nggak perlu diisi null atau kosong.`;
+    return this.turn({ threadId: input.session, role: this.coordinator(), instructions: COORDINATOR_ROLE, prompt, schema: CHAT_SCHEMA, images: input.images }, ctx);
   }
 
-  async craft(task: Task, ctx: RunContext): Promise<Craft> {
-    await this.requireTools(task);
-    ctx.signal.throwIfAborted();
+  plan(task: Task, input: PlanInput, ctx: RunContext): Promise<Brief> {
+    const prompt = input.problems.length
+      ? `Rencana kamu ditolak app:\n\n${input.problems.map((p) => `- ${p}`).join("\n")}\n\nTulis ulang rencana lengkapnya.`
+      : `Susun brief produksi buat permintaan ini:
+
+${input.request}
+
+${input.context}
+
+Aturan rencana:
+- Pakai peran sesedikit mungkin, dan cuma alat yang dia punya. Satu tahap dikerjain satu peran.
+- Tahap jalan satu-satu. Hasil tiap tahap balik ke kamu buat direview.
+- Pisahin bikin desain (design) dari masang ke game (integration), supaya owner bisa nerima desainnya dulu.
+- Pilih bukti yang cocok buat tiap kriteria. file: angka atau isi file. visual: gambar diam. motion: apa pun soal gerak, ritme, atau transisi. runtime: perilaku waktu Play. audio: bunyi. human: rasa takut, adil, atau seru.
+- Tiap kriteria harus masuk ke minimal satu tahap.
+- Jangan nambah scope di luar permintaan. Kalau peran yang dibutuhin nggak nyambung, tetap masukin dan sebut di risks.
+- Pakai standar teknis app, jangan bikin yang lain: Blender dalam meter dengan 1 stud = 0,28 m, pivot di tengah bawah, hasilnya satu file GLB plus preview PNG. Gerak direkam jadi MP4. Kriteria ukuran ditulis dalam stud.
+- Jangan minta Publish.`;
+    return this.turn({
+      threadId: task.coordinatorSession, forkFrom: input.chatSession, role: this.coordinator(), instructions: COORDINATOR_ROLE, prompt, schema: BRIEF_SCHEMA,
+      images: task.coordinatorSession ? [] : input.images,
+    }, ctx);
+  }
+
+  review(task: Task, _stage: Stage, prompt: string, ctx: RunContext) {
+    const full = `${prompt}
+
+Cek hasil aslinya: baca file-nya di folder project, buka gambarnya, dan lihat Studio kalau tahapnya nyentuh Studio. Folder tasks/ isinya catatan app, bukan hasil kerja.
+- "pass" cuma buat kriteria yang buktinya kamu lihat sendiri. Gerak nggak bisa lulus dari screenshot. Audio dan rasa main dinilai owner.
+- Kalau ada yang gagal, tulis corrections ke tahap yang bener: kode ke programmer, mesh, tekstur, dan animasi ke artist, bunyi ke audio, tujuan kabur ke kamu sendiri lewat verdict owner.
+- Kalau cuma kurang bukti dan peran itu bisa ngasih, pakai kind "evidence".
+- Kalau owner bisa nerima desainnya sambil nahan pemasangan, bilang itu di recommendation.
+- Verdict "pass" kalau tahap ini boleh lanjut, walau ada yang belum diuji.`;
+    return this.turn<any>({ threadId: task.coordinatorSession, role: this.coordinator(), instructions: COORDINATOR_ROLE, prompt: full, schema: REVIEW_SCHEMA }, ctx);
+  }
+
+  async consult({ role, prompt, images, session }: ConsultInput, ctx: RunContext): Promise<string> {
+    const safe = { ...role, can: role.can.filter((c) => c === "studio_read") };
+    const out = await this.turn<{ reply: string }>({
+      threadId: session, role: safe, instructions: `${role.instructions}\nKamu lagi ngobrol, bukan ngerjain tahap. Kamu cuma bisa baca. Jawab singkat.`,
+      prompt, images, schema: object({ reply: text("Jawaban kamu, boleh Markdown") }),
+    }, ctx);
+    return out.reply;
+  }
+
+  async status(role: Role) {
+    try {
+      const problems = await connectionProblems(this.codex, use(role.can));
+      return problems.length ? { state: "unavailable" as const, note: problems.join(" ") } : { state: "ready" as const, note: "" };
+    } catch (e) {
+      return { state: "unavailable" as const, note: e instanceof Error ? e.message : String(e) };
+    }
+  }
+
+  async work({ task, stage, role, prompt, images }: Job, ctx: RunContext): Promise<Outcome> {
     const dir = `assets/${task.id}`;
     const abs = `${WORKSPACE}/${dir}`;
     mkdirSync(abs, { recursive: true });
-    if (task.useBlender && !existsSync(`${abs}/scene.blend`)) await emptyBlend(`${abs}/scene.blend`);
+    const tools = role.can.filter((c) => stage.tools.includes(c));
+    const blender = tools.includes("blender");
+    if (blender && !existsSync(`${abs}/scene.blend`)) await emptyBlend(`${abs}/scene.blend`);
 
     const rules = [
-      `Simpan semua file di ${abs}/ (relatif: ${dir}/).`,
-      task.useBlender &&
+      `Simpan semua file di ${abs}/ (relatif: ${dir}/). File yang ada di luar tool kamu nggak bisa ditulis.`,
+      blender &&
         `Blender: pakai ${BLENDER_RUN} dengan blend_file ${abs}/scene.blend. Isi "result" dengan dict. Simpan scene-nya di akhir script dengan bpy.ops.wm.save_mainfile().
-Pakai satuan meter, dengan 1 stud = 0,28 m. Kasih nama jelas ke tiap mesh dan material. Jaga model tetap low-poly, di bawah 10.000 segitiga per mesh kecuali brief minta lain.
-Export mesh jadi GLB satu file. Render preview ke ${abs}/preview.png (maksimal 1000 px, dari sudut yang nunjukin bentuknya), lalu buka file itu dan nilai sendiri sebelum selesai.
+Tepat sebelum tiap script, tulis satu pesan singkat: apa yang dibuat, diubah, atau dihapus script itu. Owner baca pesan itu waktu mutusin izin.
+Pakai satuan meter, dengan 1 stud = 0,28 m. Kasih nama jelas ke tiap mesh dan material. Jaga di bawah 10.000 segitiga per mesh kecuali brief minta lain.
+Export mesh jadi GLB satu file. Render preview ke ${abs}/preview.png (maksimal 1000 px, dari sudut yang nunjukin bentuknya), lalu buka dan nilai sendiri sebelum selesai.
+Kalau ada kriteria gerak, render video MP4 dan isi markers serta cases dengan waktunya. Jangan ngarang waktu atau fps.
 Gabungin kerjaan ke sesedikit mungkin script, karena tiap script minta izin.`,
-      task.useAudio &&
+      tools.includes("audio") &&
         `ElevenLabs: SFX pakai creative_generate_in_flow (node_type sfx), musik pakai node_type music, dialog pakai creative_generate_speech.
-Tulis prompt suara dalam bahasa Inggris, dan jelasin bunyinya, bukan gambarnya. Cek creative_get_flow_run_status sampai selesai.
-Isi "audio" dengan generation_id yang dipilih, satu per aset. Jangan tulis link.`,
+Tulis prompt suara dalam bahasa Inggris, dan jelasin bunyinya, bukan gambarnya. Tepat sebelum tiap generate, tulis satu pesan singkat: suara apa, berapa varian, dan durasinya.
+Cek creative_get_flow_run_status sampai selesai. Isi "audio" dengan generation_id yang dipilih, satu per aset. Jangan tulis link.`,
     ].filter(Boolean);
-    const job = task.assetNote
-      ? `Aset yang udah dibuat perlu direvisi:\n\n${task.assetNote}`
-      : task.artistThread
-        ? `Kerjaan ini sempat kepotong. Cek dulu apa yang udah jadi di percakapan ini dan di folder, lalu lanjutin sisanya.
-Audio yang udah di-generate jangan di-generate lagi: panggil creative_get_flow_run_status buat ngambil hasilnya.`
-        : "Bikin semua aset di brief sekarang.";
-    const prompt = `Brief:\n\n${agreedBrief(task)}\n\nArah visual game:\n\n${readArtDirection()}\n\n${job}\n\n${rules.join("\n\n")}`;
 
     const links = new Map<string, string[]>();
-    const out = await this.turn<{ report: string; files: string[]; audio: { generation_id: string; name: string }[] }>(
-      task,
-      {
-        threadId: task.artistThread,
-        role: ARTIST_ROLE,
-        tools: { blender: task.useBlender, audio: task.useAudio },
-        prompt,
-        schema: CRAFT_SCHEMA,
-        images: task.artistThread ? [] : task.images,
-        onItem: (item) => {
-          if (item.type === "mcpToolCall" && item.server === ELEVEN) collectAudio(item.result, links);
-        },
+    const out = await this.turn<Outcome & { audio: { generation_id: string; name: string }[] }>({
+      threadId: stage.session, role: { ...role, can: tools }, instructions: role.instructions, prompt: `${prompt}\n\n${rules.join("\n\n")}`, schema: WORK_SCHEMA, images,
+      onItem: (item) => {
+        if (item.type === "mcpToolCall" && item.server === ELEVEN) collectAudio(item.result, links);
       },
-      ctx,
-    );
+    }, ctx);
 
-    const files = new Set(task.craft?.files.filter((f) => existsSync(`${WORKSPACE}/${f}`)));
-    const fresh: string[] = [];
-    for (const f of out.files) {
-      const rel = f.startsWith(`${WORKSPACE}/`) ? f.slice(WORKSPACE.length + 1) : f;
-      const path = `${WORKSPACE}/${rel}`;
-      if (!insideWorkspace(path) || !existsSync(path)) throw new Error(`ChatGPT bilang udah bikin ${f}, tapi file-nya nggak ada.`);
-      fresh.push(rel);
-    }
+    const files = [...out.files];
     for (const a of out.audio) {
       const urls = links.get(a.generation_id);
       if (!urls) throw new Error(`Audio "${a.name}" nggak ada di hasil ElevenLabs.`);
       const rel = `${dir}/${slug(a.name)}.mp3`;
       await downloadAudio(urls, `${WORKSPACE}/${rel}`, ctx.signal);
-      fresh.push(rel);
+      files.push(rel);
     }
-    const shown = new Set<string>();
-    for (const f of fresh) {
-      files.add(f);
-      // Preview sering disimpan dua kali dengan nama beda. Tampilin sekali aja.
-      const hash = createHash("sha256").update(readFileSync(`${WORKSPACE}/${f}`)).digest("hex");
-      if (shown.has(hash)) continue;
-      shown.add(hash);
-      const media = snapshotMedia(`${WORKSPACE}/${f}`);
-      if (media) ctx.log(media.kind, media.name);
+    return { report: out.report, files, clips: out.clips satisfies Clip[] };
+  }
+
+  async oldChats(): Promise<OldChat[]> {
+    const out: OldChat[] = [];
+    let cursor: string | null = null;
+    // Maksimal 200 chat terakhir, biar daftarnya tetap cepat kebuka.
+    for (let page = 0; page < 4; page++) {
+      const res: Json = await this.codex.request("thread/list", { limit: 50, cursor, sortKey: "updated_at", currentAccountOnly: true });
+      for (const t of res.data) {
+        if (t.ephemeral || t.parentThreadId || t.cwd === WORKSPACE) continue;
+        out.push({ id: t.id, title: titleOf(t.name, t.preview), folder: t.cwd ?? "", at: t.updatedAt * 1000 });
+      }
+      cursor = res.nextCursor;
+      if (!cursor) break;
     }
-    if (!files.size) throw new Error(`ChatGPT selesai tanpa bikin aset. Laporannya:\n${out.report}`);
-    return { report: out.report, files: [...files] };
+    return out.sort(newestFirst);
   }
 
-  review(task: Task, ctx: RunContext): Promise<Review> {
-    const work = task.report ? `Laporan Claude (ini klaim, bukan bukti):\n\n${task.report}` : "Task ini nggak pakai Claude, cuma aset.";
-    const assets = task.craft ? `\n\nAset yang kamu bikin:\n\n${task.craft.files.map((f) => `- ${f}`).join("\n")}\n\n${task.craft.report}` : "";
-    const prompt = `Kerjaannya udah selesai. Permintaan awal pemilik game:
-
-${task.request}
-
-Brief yang disetujui pemilik game:
-
-${agreedBrief(task)}
-
-${work}${assets}
-
-Cek hasil aslinya: baca file-nya di folder project${task.craft ? ", buka gambar preview-nya" : ""}${task.useStudio ? ", dan lihat kondisi serta screenshot di Studio" : ""}.
-Folder tasks/ isinya catatan otomatis dari app, bukan hasil kerja Claude.
-Audio nggak bisa kamu dengar, jadi bilang itu perlu didengar pemilik game.
-Nilai cuma berdasarkan brief. Pilih "revise" kalau ada kriteria yang nggak kepenuhi, "approve" kalau semuanya oke.
-Masalah kode dan Studio taruh di issues. Masalah model atau audio taruh di asset_issues. Dua-duanya kosong kalau approve.
-Nilai juga apakah hasilnya beneran ngasih efek yang diminta di permintaan awal, bukan cuma cocok di atas kertas.
-Selera kecil di luar brief taruh di summary.`;
-    return this.turn(task, { threadId: task.directorThread, role: ROLE, tools: { studio: task.useStudio }, prompt, schema: REVIEW_SCHEMA }, ctx);
+  async adopt(id: string, role: Role) {
+    const old = (await this.oldChats()).find((c) => c.id === id);
+    if (!old) throw new BadAction("Chat-nya nggak ketemu.");
+    const { data } = await this.codex.request("thread/turns/list", { threadId: id, limit: SHOWN_TURNS, itemsView: "full" });
+    const lines: ChatLine[] = [];
+    for (const turn of data.reverse()) {
+      for (const item of turn.items) {
+        if (item.type === "userMessage") {
+          const text = item.content.filter((c: Json) => c.type === "text").map((c: Json) => c.text).join("\n");
+          lines.push({ lane: "lu", text: cleanText(text) });
+        }
+        if (item.type === "agentMessage") lines.push({ lane: role.id, text: cleanText(item.text) });
+      }
+    }
+    const { thread } = await this.codex.request("thread/fork", {
+      ...(await this.settings(role, COORDINATOR_ROLE)), threadId: id, excludeTurns: true,
+    });
+    return { session: thread.id as string, title: old.title, lines: lastTurns(lastAnswers(lines)) };
   }
 
-  async chat(input: ChatInput, ctx: RunContext): Promise<ChatAnswer> {
-    const prompt = `${input.context ? `${input.context}\n\n---\n\n` : ""}Arah visual game sekarang (ART_DIRECTION.md):
-
-${readArtDirection()}
-
----
-
-Pesan pemilik game:
-
-${input.text}
-
-Isi "task" cuma kalau dia jelas mau sesuatu dikerjain. Isi "art_direction" cuma kalau dia minta arah visualnya disusun atau diubah. Selain itu null.`;
-    const out = await this.turn<{ reply: string; task: ChatAnswer["proposal"]; art_direction: string | null }>(
-      null,
-      { threadId: input.session, role: CHAT_ROLE, tools: { studio: true }, prompt, schema: CHAT_SCHEMA, images: input.images },
-      ctx,
-    );
-    return { text: out.reply, proposal: out.task, artDirection: out.art_direction };
-  }
-
-  private async requireTools(task: Task) {
-    const problems = await connectionProblems(this.codex, { blender: task.useBlender, audio: task.useAudio });
-    if (problems.length) throw new Error(problems.join("\n"));
-  }
-
-  /** `task` null buat obrolan: di situ nggak ada yang bisa dimintain izin. */
-  private async turn<T>(task: Task | null, t: Turn, ctx: RunContext): Promise<T> {
-    const settings = {
+  private async settings(role: Pick<Role, "can" | "model">, instructions: string) {
+    return {
       cwd: WORKSPACE,
       sandbox: "read-only",
       approvalPolicy: "on-request",
       approvalsReviewer: "user",
-      developerInstructions: t.role,
-      model: process.env.CODEX_MODEL ?? null,
-      config: await threadConfig(this.codex, t.tools),
+      developerInstructions: instructions,
+      model: role.model ?? process.env.CODEX_MODEL ?? null,
+      config: await threadConfig(this.codex, use(role.can)),
     };
+  }
+
+  private async turn<T>(t: Turn, ctx: RunContext): Promise<T> {
+    const settings = await this.settings(t.role, t.instructions);
     const { thread } = t.threadId
-      ? await this.codex.request("thread/resume", { ...settings, threadId: t.threadId })
-      : await this.codex.request("thread/start", settings);
+      ? await this.codex.request("thread/resume", { ...settings, threadId: t.threadId, excludeTurns: true })
+      : t.forkFrom
+        ? await this.codex.request("thread/fork", { ...settings, threadId: t.forkFrom, excludeTurns: true })
+        : await this.codex.request("thread/start", settings);
     const threadId: string = thread.id;
     ctx.remember(threadId);
     ctx.signal.throwIfAborted();
@@ -323,11 +344,19 @@ Isi "task" cuma kalau dia jelas mau sesuatu dikerjain. Isi "art_direction" cuma 
         const args = meta.tool_params ?? {};
         const call = [...calls.values()].find((c) => c.server === server && isDeepStrictEqual(c.arguments ?? {}, args));
         if (!call) return false;
-        const verdict = judge(server, call.tool, args);
-        if (verdict !== "ask" || !task) return verdict === "allow";
+        const verdict = judge(t.role.can, server, call.tool, args);
+        if (verdict !== "ask") return verdict === "allow";
         const paid = server === ELEVEN;
-        const note = paid ? await this.price(threadId, call.tool, args) : undefined;
-        return (await this.ask(task, "chatgpt", { tool: call.tool, input: args, note, onceOnly: paid }, ctx.signal)).ok;
+        const claim = final && { summary: final.slice(0, 1_200), adds: [], changes: [], removes: [], rollback: paid ? "Kredit yang kepakai nggak balik." : "File blend di folder task bisa dibuang. Nggak ada yang berubah di game." };
+        const blend = String(args.blend_file ?? "").replace(`${WORKSPACE}/`, "");
+        const { ok } = await ctx.act({
+          callId: call.id, tool: call.tool, kind: paid ? "credit" : "blender", input: args, claim: claim || null,
+          flags: paid ? ["Kredit yang kepakai nggak bisa dibalikin."] : ["Script Blender itu Python biasa, jadi bisa ngakses file lain di Mac ini."],
+          ...(paid
+            ? { target: async () => ({ key: ELEVEN, label: "ElevenLabs" }), cost: () => this.price(threadId, call.tool, args) }
+            : { target: async () => ({ key: blend, label: `Blender di latar belakang · ${blend}` }) }),
+        });
+        return ok;
       };
       const cleanups = [
         this.codex.setGate(threadId, gate),
@@ -340,6 +369,10 @@ Isi "task" cuma kalau dia jelas mau sesuatu dikerjain. Isi "art_direction" cuma 
           }
           if (method === "item/completed") {
             calls.delete(p.item.id);
+            if (p.item.type === "mcpToolCall") {
+              const said = (p.item.result?.content ?? []).filter((c: Json) => c?.type === "text").map((c: Json) => c.text).join("\n");
+              ctx.done(p.item.id, !p.item.error && !p.item.result?.isError, p.item.error?.message ?? said);
+            }
             if (p.item.type === "agentMessage") {
               // Pesan terakhir adalah JSON hasil; yang sebelumnya obrolan progres.
               if (final) ctx.log("message", final);
@@ -347,6 +380,10 @@ Isi "task" cuma kalau dia jelas mau sesuatu dikerjain. Isi "art_direction" cuma 
             }
             logResult(p.item, ctx);
             t.onItem?.(p.item);
+          }
+          if (method === "thread/tokenUsage/updated") {
+            const { inputTokens: input, outputTokens: output } = p.tokenUsage.last;
+            ctx.usage({ input, output, cost: null }, "add");
           }
           if (method === "turn/completed") {
             if (p.turn.status !== "completed") {
@@ -381,22 +418,36 @@ Isi "task" cuma kalau dia jelas mau sesuatu dikerjain. Isi "art_direction" cuma 
     });
   }
 
-  /** Tanya harga ke ElevenLabs tanpa generate, buat ditampilin di layar izin. */
-  private async price(threadId: string, tool: string, input: Record<string, unknown>): Promise<string> {
-    const unknown = "Perkiraan biaya nggak kebaca. Generate ini tetap makan kredit ElevenLabs.";
+  /** Tanya harga ke ElevenLabs tanpa generate. Kalau angkanya nggak kebaca, aksinya nggak bisa diizinin. */
+  private async price(threadId: string, tool: string, input: Record<string, unknown>) {
+    const call = this.codex.request("mcpServer/tool/call", { threadId, server: ELEVEN, tool, arguments: { ...input, estimate_only: true } });
+    const late = new Promise<never>((_, reject) => setTimeout(() => reject(new Error("Perkiraan biaya dari ElevenLabs nggak datang.")), 20_000).unref());
+    const res = await Promise.race([call, late]);
+    const said = res.content?.find((c: Json) => c.type === "text")?.text ?? "";
+    const credits = res.isError ? null : readCredits(res.structuredContent ?? said);
+    if (credits === null) throw new Error("Biayanya nggak kebaca, jadi app nggak bisa ngejaga batasnya.");
+    return { credits, label: `Sekitar ${credits.toLocaleString("id-ID")} kredit ElevenLabs` };
+  }
+}
+
+/** Cari angka kredit di jawaban perkiraan. Cuma nerima field yang jelas soal kredit. */
+export function readCredits(from: unknown): number | null {
+  let data = from;
+  if (typeof from === "string") {
     try {
-      const call = this.codex.request("mcpServer/tool/call", {
-        threadId, server: ELEVEN, tool, arguments: { ...input, estimate_only: true },
-      });
-      const late = new Promise<never>((_, reject) => setTimeout(() => reject(new Error("timeout")), 20_000).unref());
-      const res = await Promise.race([call, late]);
-      if (res.isError) return unknown;
-      const text = res.content?.find((c: Json) => c.type === "text")?.text;
-      return text ? `Perkiraan dari ElevenLabs: ${text.slice(0, 600)}` : unknown;
+      data = JSON.parse(from);
     } catch {
-      return unknown;
+      const m = /(\d[\d,]*(?:\.\d+)?)\s*credits?\b/i.exec(from);
+      return m ? Number(m[1]!.replace(/,/g, "")) : null;
     }
   }
+  const found: number[] = [];
+  const walk = (v: unknown, key: string) => {
+    if (typeof v === "number" && /credit/i.test(key) && !/remain|left|balance|limit|used|available/i.test(key)) found.push(v);
+    else if (v && typeof v === "object") for (const [k, x] of Object.entries(v)) walk(x, /credit/i.test(k) || !/credit/i.test(key) ? k : `${key}.${k}`);
+  };
+  walk(data, "");
+  return found.length ? Math.max(...found) : null;
 }
 
 /** Scene kosong punya task ini sendiri, dibikin tanpa nyentuh Blender yang lagi kebuka. */

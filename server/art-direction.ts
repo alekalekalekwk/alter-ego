@@ -1,11 +1,12 @@
-import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { DATA, WORKSPACE } from "./config.ts";
 
 const FILE = `${WORKSPACE}/ART_DIRECTION.md`;
+const OLD = `${DATA}/art-direction`;
 
 const TEMPLATE = `# Arah visual
 
-Isi file ini dengan gaya game lu, atau minta ChatGPT nyusun lewat obrolan. ChatGPT baca ini setiap bikin brief baru.
+Isi file ini dengan gaya game lu, atau minta ChatGPT nyusun lewat obrolan. Semua peran baca ini waktu ngerjain task.
 
 - Mood:
 - Palet warna:
@@ -30,8 +31,18 @@ export function readArtDirection(): string {
 /** Ganti isinya, dan simpan versi lama di data/art-direction. */
 export function saveArtDirection(text: string) {
   if (existsSync(FILE)) {
-    mkdirSync(`${DATA}/art-direction`, { recursive: true });
-    renameSync(FILE, `${DATA}/art-direction/${new Date().toISOString().replace(/[:.]/g, "-")}.md`);
+    mkdirSync(OLD, { recursive: true });
+    renameSync(FILE, `${OLD}/${new Date().toISOString().replace(/[:.]/g, "-")}.md`);
   }
   writeFileSync(FILE, text.endsWith("\n") ? text : `${text}\n`);
+}
+
+const NAME = /^[\dTZ-]+\.md$/;
+
+export function oldVersions(): string[] {
+  return existsSync(OLD) ? readdirSync(OLD).filter((f) => NAME.test(f)).sort().reverse() : [];
+}
+
+export function readOldVersion(name: string): string | null {
+  return NAME.test(name) && existsSync(`${OLD}/${name}`) ? readFileSync(`${OLD}/${name}`, "utf8") : null;
 }

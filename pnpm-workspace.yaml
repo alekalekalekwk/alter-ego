@@ -1,3 +1,5 @@
 allowBuilds:
   # Binary esbuild udah dibawa paket opsionalnya, script instalnya nggak perlu.
   esbuild: false
+  # Script ini ngunduh app Electron-nya.
+  electron: true

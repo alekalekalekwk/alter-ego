@@ -1,0 +1,340 @@
+import { createReadStream, existsSync, readdirSync, readFileSync } from "node:fs";
+import { type IncomingMessage, type ServerResponse, createServer } from "node:http";
+import type { AddressInfo } from "node:net";
+import { extname, resolve, sep } from "node:path";
+import { z } from "zod";
+import type { RoleStatus, Snapshot, Thread, VisualProposal } from "../shared.ts";
+import type { Agents } from "./agents.ts";
+import { ensureArtDirection, oldVersions, readArtDirection, readOldVersion, saveArtDirection } from "./art-direction.ts";
+import { Chat } from "./chat.ts";
+import { DATA, PORT, WEB, WORKSPACE } from "./config.ts";
+import { BadAction } from "./errors.ts";
+import { Flow } from "./flow.ts";
+import { isImage, saveUpload } from "./images.ts";
+import { Ledger } from "./ledger.ts";
+import { takeLock } from "./lock.ts";
+import { sendMedia } from "./media.ts";
+import { writeNotes } from "./memory.ts";
+import type { Roles } from "./roles.ts";
+import { Store } from "./store.ts";
+
+const Images = z.array(z.string().refine(isImage)).max(6).default([]);
+const Id = z.string().min(1).max(100);
+const Note = z.string().max(20_000);
+const Body = {
+  send: z.object({ threadId: Id.nullable(), to: Id, text: Note, images: Images }),
+  adopt: z.object({ from: z.enum(["codex", "claude"]), chatId: Id }),
+  thread: z.object({ title: z.string().trim().min(1).max(80), topic: z.string().trim().max(40).nullable(), pinned: z.boolean(), archived: z.boolean() }).partial(),
+  event: z.object({ eventId: z.number().int() }),
+  version: z.object({ version: z.number().int() }),
+  accept: z.object({ kind: z.enum(["full", "partial"]) }),
+  revise: z.object({ note: Note, who: Id.default("auto") }),
+  attest: z.object({ criterion: Id, status: z.enum(["pass", "fail", "untested"]), note: Note.default("") }),
+  pause: z.object({ on: z.boolean() }),
+  decide: z.object({ hash: Id, allow: z.boolean(), note: z.string().max(5_000).optional() }),
+  reconcile: z.object({ happened: z.boolean() }),
+  decision: z.object({ threadId: Id, text: z.string().trim().min(1).max(2_000), project: z.boolean(), source: z.string().max(80) }),
+  status: z.object({ status: z.enum(["locked", "released"]) }),
+  proposal: z.object({ text: z.string().trim().min(1).max(60_000), from: z.string().max(80), reason: z.string().max(300) }),
+  accepted: z.object({ accept: z.boolean(), at: z.number() }),
+  project: z.object({ name: z.string().trim().min(1).max(60) }),
+};
+
+async function body(req: IncomingMessage): Promise<unknown> {
+  // Wajib JSON: form dari situs lain nggak bisa ngirim tipe ini tanpa CORS.
+  if (!req.headers["content-type"]?.startsWith("application/json")) throw new BadAction("Harus JSON.");
+  let raw = "";
+  for await (const chunk of req) {
+    raw += chunk;
+    if (raw.length > 100_000) throw new BadAction("Teksnya kepanjangan.");
+  }
+  try {
+    return JSON.parse(raw || "{}");
+  } catch {
+    throw new BadAction("JSON-nya rusak.");
+  }
+}
+
+async function upload(req: IncomingMessage): Promise<string> {
+  // Tipe image/* juga nggak bisa dikirim form dari situs lain.
+  if (!req.headers["content-type"]?.startsWith("image/")) throw new BadAction("Cuma bisa gambar.");
+  const chunks: Buffer[] = [];
+  let size = 0;
+  for await (const chunk of req) {
+    size += chunk.length;
+    if (size > 8 * 1024 * 1024) throw new BadAction("Gambarnya kegedean. Maksimal 8 MB.");
+    chunks.push(chunk);
+  }
+  const name = saveUpload(Buffer.concat(chunks));
+  if (!name) throw new BadAction("Gambarnya harus PNG, JPG, atau WebP.");
+  return name;
+}
+
+const json = (res: ServerResponse, status: number, data: unknown) =>
+  res.writeHead(status, { "content-type": "application/json" }).end(JSON.stringify(data));
+
+const MIME: Record<string, string> = {
+  ".html": "text/html; charset=utf-8", ".js": "text/javascript", ".css": "text/css", ".svg": "image/svg+xml",
+  ".png": "image/png", ".jpg": "image/jpeg", ".webp": "image/webp",
+  ".mp3": "audio/mpeg", ".wav": "audio/wav", ".ogg": "audio/ogg",
+};
+
+function file(res: ServerResponse, base: string, path: string) {
+  const full = resolve(base, `.${path}`);
+  if (!full.startsWith(base + sep) || !existsSync(full)) return json(res, 404, { error: "Nggak ketemu." });
+  res.writeHead(200, {
+    "content-type": MIME[extname(full)] ?? "application/octet-stream",
+    "x-content-type-options": "nosniff",
+  });
+  createReadStream(full).pipe(res);
+}
+
+
+/** Nyalain server dengan agen yang dikasih. Mode simulasi pakai jalur yang sama, cuma agennya yang beda. */
+export function start({ roles, build, simulation = false, onStop }: { roles: Roles; build: () => Agents; simulation?: boolean; onStop: () => void }) {
+  const unlock = takeLock(`${DATA}/duo.lock`);
+  process.on("exit", unlock);
+  const store = new Store(`${DATA}/duo.db`);
+  store.migrate();
+  store.recover();
+  ensureArtDirection();
+  const agents = build();
+  const clients = new Set<ServerResponse>();
+  const push = (type: string, data: unknown) => {
+    for (const c of clients) c.write(`event: ${type}\ndata: ${JSON.stringify(data)}\n\n`);
+  };
+
+  const snapshot = (): Snapshot => ({
+    project: store.get<string>("project") ?? "Proyek game",
+    simulation,
+    roles: roles.all().map((r) => ({
+      ...r,
+      status: !r.via
+        ? { state: "unavailable", note: "Belum punya konektor.", at: null }
+        : (store.get<RoleStatus>(`role:${r.id}`) ?? { state: "unknown", note: "", at: null }),
+    })),
+    roleError: roles.error,
+    threads: store.threads(),
+    tasks: store.tasks(),
+    actions: store.openActions(),
+    decisions: store.decisions(),
+    visual: { text: readArtDirection(), proposal: store.get<VisualProposal | null>("visual:proposal") ?? null },
+    ...flow.state(),
+    chat: chat.state(),
+  });
+
+  // Banyak perubahan bisa datang barengan. Cukup kirim kondisi terakhirnya.
+  let queued = false;
+  const changed = () => {
+    if (queued) return;
+    queued = true;
+    setImmediate(() => {
+      queued = false;
+      if (clients.size) push("state", snapshot());
+    });
+  };
+  const event = (e: unknown) => push("event", e);
+  const ledger = new Ledger(store, { changed, log: (taskId, lane, kind, text) => event(store.addEvent({ taskId, lane, kind, text })) });
+  const flow = new Flow(store, agents, roles, ledger, { changed, event, saved: writeNotes });
+  const chat = new Chat(store, agents, roles, flow, { changed, event });
+  flow.recover(ledger.recover());
+  chat.recover();
+
+  const patchThread = (id: string, patch: Partial<Thread>) => {
+    const t = store.thread(id);
+    if (!t) throw new BadAction("Obrolannya nggak ketemu.");
+    store.saveThread({ ...t, ...patch, autoTitle: patch.title || patch.topic !== undefined ? false : t.autoTitle });
+  };
+  const eventIn = (threadId: string, eventId: number) => {
+    const e = store.event(eventId);
+    if (e?.taskId !== threadId) throw new BadAction("Pesannya nggak ketemu.");
+    return e;
+  };
+  const checkRoles = () =>
+    Promise.all(roles.all().map(async (r) => {
+      if (!r.via) return;
+      store.set(`role:${r.id}`, { ...(await agents.workers[r.via].status(r)), at: Date.now() });
+      changed();
+    }));
+
+  /** Balikin undefined kalau alamatnya nggak dikenal. */
+  async function get(parts: string[], query: URLSearchParams): Promise<unknown> {
+    const [kind, id, action] = parts;
+    if (kind === "state") return snapshot();
+    if (kind === "old-chats" && (id === "codex" || id === "claude")) return chat.oldChats(id);
+    if ((kind === "threads" || kind === "tasks") && id && action === "events") return store.events(id);
+    if (kind === "tasks" && id && action === "actions") return store.actions(id);
+    if (kind === "tasks" && id && action === "handoffs") return handoffs(id);
+    if (kind === "visual" && id === "versions") return oldVersions();
+    if (kind === "visual" && id === "version") return { text: readOldVersion(query.get("name") ?? "") };
+    if (kind === "search") return search(store, query.get("q") ?? "");
+  }
+
+  async function post(parts: string[], data: unknown): Promise<unknown> {
+    const [kind, id, action] = parts;
+    const ok = { ok: true };
+    if (kind === "chat" && id === "send") {
+      const { threadId, to, text, images } = Body.send.parse(data);
+      return { threadId: chat.send(threadId, to, text, images).threadId };
+    }
+    if (kind === "chat" && id === "stop") return chat.stop(), ok;
+    if (kind === "chat" && id === "adopt") {
+      const { from, chatId } = Body.adopt.parse(data);
+      return { threadId: await chat.adopt(from, chatId) };
+    }
+    if (kind === "threads" && id) {
+      if (action === "branch") return { threadId: chat.branch(id, Body.event.parse(data).eventId) };
+      if (action === "task") {
+        const e = eventIn(id, Body.event.parse(data).eventId);
+        return flow.create(id, e.kind === "proposal" ? JSON.parse(e.text).request : e.text);
+      }
+      if (!action) return patchThread(id, Body.thread.parse(data)), changed(), ok;
+    }
+    if (kind === "tasks" && id) {
+      if (action === "approve") return flow.approveBrief(id, Body.version.parse(data).version), ok;
+      if (action === "accept") return flow.accept(id, Body.accept.parse(data).kind), ok;
+      if (action === "revise") {
+        const { note, who } = Body.revise.parse(data);
+        return flow.revise(id, note, who), ok;
+      }
+      if (action === "check") {
+        const { criterion, status, note } = Body.attest.parse(data);
+        return flow.attest(id, criterion, status, note), ok;
+      }
+      if (action === "pause") return flow.pause(id, Body.pause.parse(data).on), ok;
+      if (action === "stop") return flow.stop(id), ok;
+      if (action === "cancel") return flow.cancel(id), ok;
+      if (action === "resume") return flow.resume(id), ok;
+    }
+    if (kind === "actions" && id) {
+      if (action === "decide") {
+        const { hash, allow, note } = Body.decide.parse(data);
+        await flow.decide(id, hash, allow, note);
+        return ok;
+      }
+      if (action === "reconcile") return flow.reconcile(id, Body.reconcile.parse(data).happened), changed(), ok;
+    }
+    if (kind === "decisions" && !id) {
+      const { threadId, ...d } = Body.decision.parse(data);
+      return flow.lock(threadId, d), changed(), ok;
+    }
+    if (kind === "decisions" && id) {
+      const d = store.decision(id);
+      if (!d) throw new BadAction("Keputusannya nggak ketemu.");
+      store.saveDecision({ ...d, status: Body.status.parse(data).status, decidedAt: Date.now() });
+      return changed(), ok;
+    }
+    if (kind === "visual" && id === "propose") {
+      store.set("visual:proposal", { ...Body.proposal.parse(data), at: Date.now() } satisfies VisualProposal);
+      return changed(), ok;
+    }
+    if (kind === "visual" && id === "decide") {
+      const { accept, at } = Body.accepted.parse(data);
+      const p = store.get<VisualProposal | null>("visual:proposal");
+      if (!p || p.at !== at) throw new BadAction("Usulannya udah berubah. Cek lagi yang terbaru.");
+      if (accept) saveArtDirection(p.text);
+      store.set("visual:proposal", null);
+      return changed(), ok;
+    }
+    if (kind === "roles" && id === "check") return await checkRoles(), ok;
+    if (kind === "project") return store.set("project", Body.project.parse(data).name), changed(), ok;
+  }
+
+  const hosts = new Set<string>();
+  const server = createServer(async (req, res) => {
+    try {
+      // App ini bisa nyuruh AI ngubah file, jadi cuma halaman lokalnya sendiri yang boleh manggil.
+      const origin = req.headers.origin;
+      if (!hosts.has(req.headers.host ?? "") || (origin && !hosts.has(origin.replace("http://", "")))) return json(res, 403, { error: "Ditolak." });
+      const url = new URL(req.url ?? "/", "http://localhost");
+      const path = decodeURIComponent(url.pathname);
+      const [, api, ...parts] = path.split("/");
+
+      if (req.method === "GET") {
+        if (path === "/api/stream") {
+          res.writeHead(200, { "content-type": "text/event-stream", "cache-control": "no-cache" });
+          clients.add(res);
+          req.on("close", () => clients.delete(res));
+          res.write(`event: state\ndata: ${JSON.stringify(snapshot())}\n\n`);
+          return;
+        }
+        if (api === "api") {
+          const out = await get(parts, url.searchParams);
+          return out === undefined ? json(res, 404, { error: "Nggak ketemu." }) : json(res, 200, out);
+        }
+        if (api === "images") return file(res, `${DATA}/images`, `/${parts[0]}`);
+        if (api === "media") return sendMedia(req, res, parts[0] ?? "") || json(res, 404, { error: "Media-nya nggak ketemu." });
+        return file(res, WEB, path === "/" ? "/index.html" : path);
+      }
+      if (req.method === "POST" && api === "api") {
+        if (parts[0] === "images") return json(res, 200, { name: await upload(req) });
+        const out = await post(parts, await body(req));
+        return out === undefined ? json(res, 404, { error: "Nggak ketemu." }) : json(res, 200, out);
+      }
+      json(res, 404, { error: "Nggak ketemu." });
+    } catch (e) {
+      const known = e instanceof BadAction || e instanceof z.ZodError;
+      if (!known) console.error(e);
+      if (!res.headersSent) json(res, known ? 400 : 500, { error: e instanceof BadAction ? e.message : "Permintaannya gagal diproses." });
+    }
+  });
+
+  server.listen(PORT, "127.0.0.1", () => {
+    const { port } = server.address() as AddressInfo;
+    hosts.add(`localhost:${port}`).add(`127.0.0.1:${port}`);
+    console.log(`Duo Studio jalan di http://localhost:${port}${simulation ? " (simulasi)" : ""}`);
+    process.send?.({ port });
+  });
+
+  // "disconnect" muncul kalau app desktop-nya mati duluan.
+  for (const sig of ["SIGINT", "SIGTERM", "disconnect"] as const) {
+    process.on(sig, () => {
+      flow.shutdown();
+      chat.shutdown();
+      onStop();
+      process.exit(0);
+    });
+  }
+}
+
+/** Paket serah terima yang pernah dikirim, persis isinya. */
+function handoffs(taskId: string): { name: string; text: string }[] {
+  if (!/^[0-9a-f]{8}$/.test(taskId)) return [];
+  const dir = `${WORKSPACE}/tasks/${taskId}/serah-terima`;
+  if (!existsSync(dir)) return [];
+  return readdirSync(dir).filter((f) => f.endsWith(".md")).sort().map((name) => ({ name, text: readFileSync(`${dir}/${name}`, "utf8") }));
+}
+
+export interface Hit {
+  threadId: string;
+  title: string;
+  topic: string | null;
+  archived: boolean;
+  /** Potongan isi yang cocok. */
+  snippet: string | null;
+}
+
+/** Cari di judul, topik, isi pesan, nama task, id task, dan nama aset. */
+export function search(store: Store, raw: string): Hit[] {
+  const q = raw.trim().toLowerCase();
+  const threads = store.threads();
+  const out = new Map<string, Hit>();
+  const add = (id: string, snippet: string | null) => {
+    const t = threads.find((x) => x.id === id);
+    if (t && !out.has(id)) out.set(id, { threadId: id, title: t.title, topic: t.topic, archived: t.archived, snippet });
+  };
+  for (const t of threads) if (!q || `${t.title} ${t.topic ?? ""}`.toLowerCase().includes(q)) add(t.id, null);
+  if (!q) return [...out.values()].slice(0, 40);
+  const tasks = store.tasks();
+  for (const t of tasks) {
+    if (`${t.title} ${t.id}`.toLowerCase().includes(q)) add(t.threadId, `Task ${t.id}: ${t.title}`);
+    const a = t.artifacts.find((x) => x.name.toLowerCase().includes(q));
+    if (a) add(t.threadId, `Aset: ${a.name}`);
+  }
+  for (const e of store.search(q)) {
+    const at = e.text.toLowerCase().indexOf(q);
+    const part = e.text.slice(Math.max(0, at - 40), at + 80).replace(/\s+/g, " ");
+    add(tasks.find((t) => t.id === e.taskId)?.threadId ?? e.taskId, `${at > 40 ? "…" : ""}${part}`);
+  }
+  return [...out.values()].slice(0, 40);
+}
