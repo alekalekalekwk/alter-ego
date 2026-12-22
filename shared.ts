@@ -43,6 +43,8 @@ export interface Task {
   id: string;
   title: string;
   request: string;
+  /** Gambar referensi dari user, nama file di data/images. */
+  images: string[];
   useStudio: boolean;
   useBlender: boolean;
   useAudio: boolean;
@@ -74,7 +76,7 @@ export interface TimelineEvent {
   id: number;
   taskId: string;
   lane: Lane;
-  kind: "message" | "tool" | "image" | "audio" | "brief" | "review" | "error";
+  kind: "message" | "tool" | "image" | "audio" | "brief" | "review" | "proposal" | "art_direction" | "error";
   text: string;
   at: number;
 }
@@ -91,7 +93,24 @@ export interface Approval {
   onceOnly: boolean;
 }
 
+/** Dipakai sebagai taskId buat isi obrolan. */
+export const CHAT = "obrolan";
+
+export interface Chat {
+  /** AI yang lagi ngejawab. */
+  busy: Asker | null;
+}
+
+/** Task yang diusulin ChatGPT di obrolan. User yang mutusin mau dibikin atau nggak. */
+export interface Proposal {
+  request: string;
+  useStudio: boolean;
+  useBlender: boolean;
+  useAudio: boolean;
+}
+
 export interface Snapshot {
+  chat: Chat;
   tasks: Task[];
   approvals: Approval[];
   activeTaskId: string | null;

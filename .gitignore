@@ -4,6 +4,5 @@ data/
 .DS_Store
 .env*
 
-# Isi game dan hasil kerja AI tetap di Mac ini. Yang ikut Git cuma template arah visualnya.
-workspace/*
-!workspace/ART_DIRECTION.md
+# Isi game, arah visual, dan hasil kerja AI tetap di Mac ini.
+workspace/

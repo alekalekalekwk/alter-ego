@@ -1,4 +1,4 @@
-import type { Asker, Brief, Craft, Review, Task } from "../shared.ts";
+import type { Asker, Brief, Craft, Proposal, Review, Task } from "../shared.ts";
 
 /** Brief plus perubahan dari user, buat dibaca Claude dan ChatGPT dengan isi yang sama. */
 export function agreedBrief(task: Task): string {
@@ -22,6 +22,25 @@ export interface RunContext {
   log: Log;
   /** Simpan id percakapan secepatnya, supaya bisa dilanjutin walau turn-nya gagal. */
   remember: (id: string) => void;
+}
+
+export interface ChatInput {
+  text: string;
+  images: string[];
+  /** Kejadian yang belum diketahui AI ini. */
+  context: string;
+  session: string | null;
+}
+
+export interface ChatAnswer {
+  /** Kosong kalau jawabannya udah dikirim lewat ctx.log. */
+  text: string;
+  proposal: Proposal | null;
+  artDirection: string | null;
+}
+
+export interface Chatter {
+  chat(input: ChatInput, ctx: RunContext): Promise<ChatAnswer>;
 }
 
 export interface Director {

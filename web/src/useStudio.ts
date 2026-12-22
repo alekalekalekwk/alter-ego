@@ -12,6 +12,28 @@ export async function post<T = unknown>(path: string, data: unknown = {}): Promi
   return out;
 }
 
+/** Kecilin gambar dulu di browser: lebih cepat dikirim, dan metadata lokasi foto ikut kebuang. */
+export async function upload(file: File): Promise<string> {
+  const bitmap = await createImageBitmap(file).catch(() => {
+    throw new Error(`${file.name} nggak kebaca sebagai gambar.`);
+  });
+  const scale = Math.min(1, 1600 / Math.max(bitmap.width, bitmap.height));
+  const canvas = document.createElement("canvas");
+  canvas.width = Math.max(1, Math.round(bitmap.width * scale));
+  canvas.height = Math.max(1, Math.round(bitmap.height * scale));
+  const g = canvas.getContext("2d")!;
+  g.fillStyle = "#fff";
+  g.fillRect(0, 0, canvas.width, canvas.height);
+  g.drawImage(bitmap, 0, 0, canvas.width, canvas.height);
+  bitmap.close();
+  const blob = await new Promise<Blob | null>((r) => canvas.toBlob(r, "image/jpeg", 0.9));
+  if (!blob) throw new Error("Gambarnya gagal diproses.");
+  const res = await fetch("/api/images", { method: "POST", headers: { "content-type": "image/jpeg" }, body: blob });
+  const out = await res.json();
+  if (!res.ok) throw new Error(out.error);
+  return out.name;
+}
+
 /** State dari server, plus timeline buat task yang lagi dibuka. */
 export function useStudio(taskId: string | null) {
   const [snapshot, setSnapshot] = useState<Snapshot | null>(null);

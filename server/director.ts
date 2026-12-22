@@ -3,13 +3,14 @@ import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync } from "node:fs";
 import { isDeepStrictEqual, promisify } from "node:util";
 import type { Brief, Craft, Review, Task } from "../shared.ts";
-import { type Ask, agreedBrief, type Director, type RunContext } from "./agents.ts";
+import { type Ask, agreedBrief, type ChatAnswer, type ChatInput, type Chatter, type Director, type RunContext } from "./agents.ts";
+import { readArtDirection } from "./art-direction.ts";
 import { collectAudio, downloadAudio } from "./audio.ts";
 import { type CodexServer, type Json } from "./codex.ts";
 import {
   BLENDER, BLENDER_APP, BLENDER_COMMAND, ELEVEN, STUDIO, STUDIO_COMMAND, STUDIO_READ_TOOLS, WORKSPACE,
 } from "./config.ts";
-import { saveImage, snapshotMedia } from "./images.ts";
+import { imagePath, saveImage, snapshotMedia } from "./images.ts";
 import { BLENDER_FREE, BLENDER_RUN, ELEVEN_FREE, ELEVEN_PAID, insideWorkspace, judge } from "./policy.ts";
 
 export interface Tools {
@@ -107,13 +108,24 @@ const REVIEW_SCHEMA = object({
   asset_issues: { ...strings, description: "Yang harus dibenerin di model 3D atau audio" },
 });
 
-function artDirection() {
-  try {
-    return readFileSync(`${WORKSPACE}/ART_DIRECTION.md`, "utf8");
-  } catch {
-    return "(belum ada)";
-  }
-}
+const CHAT_ROLE = `Kamu lead art director dan asisten pribadi pemilik game Roblox. Ngobrol santai pakai bahasa Indonesia, singkat dan langsung ke inti.
+Kamu satu ruang obrolan sama Claude, programmer-nya. Isi obrolan dengan Claude ikut dikasih ke kamu.
+Di obrolan ini kamu cuma bisa baca. Buat ngerjain sesuatu, usulin task: app yang bikin task-nya kalau pemilik game setuju.`;
+
+const nullable = (schema: Json) => ({ anyOf: [schema, { type: "null" }] });
+
+const CHAT_SCHEMA = object({
+  reply: { type: "string", description: "Jawaban ke pemilik game, boleh Markdown" },
+  task: nullable(
+    object({
+      request: { type: "string", description: "Permintaan yang lengkap dan bisa dipahami tanpa baca obrolan ini" },
+      useStudio: { type: "boolean", description: "Perlu baca atau ngubah Roblox Studio" },
+      useBlender: { type: "boolean", description: "Perlu bikin model 3D baru" },
+      useAudio: { type: "boolean", description: "Perlu bikin audio baru" },
+    }),
+  ),
+  art_direction: nullable({ type: "string", description: "Isi baru ART_DIRECTION.md secara utuh, dalam Markdown" }),
+});
 
 interface Turn {
   threadId: string | null;
@@ -121,10 +133,11 @@ interface Turn {
   tools: Tools;
   prompt: string;
   schema: Json;
+  images?: string[];
   onItem?: (item: Json) => void;
 }
 
-export class CodexDirector implements Director {
+export class CodexDirector implements Director, Chatter {
   constructor(private codex: CodexServer, private ask: Ask) {}
 
   async brief(task: Task, ctx: RunContext): Promise<Brief> {
@@ -132,7 +145,7 @@ export class CodexDirector implements Director {
     const can = [task.useBlender && "model 3D di Blender", task.useAudio && "SFX, musik, dan suara di ElevenLabs"].filter(Boolean);
     const prompt = task.note
       ? `Pemilik game minta brief-nya diubah:\n\n${task.note}\n\nTulis ulang brief lengkapnya.`
-      : `Bikin brief buat permintaan ini:\n\n${task.request}\n\nArah visual game (ART_DIRECTION.md):\n\n${artDirection()}\n\n${
+      : `Bikin brief buat permintaan ini:\n\n${task.request}\n\nArah visual game (ART_DIRECTION.md):\n\n${readArtDirection()}\n\n${task.images?.length ? "Gambar yang dilampirin itu referensi dari pemilik game.\n\n" : ""}${
           task.useStudio
             ? "Kamu boleh baca Roblox Studio buat ngerti kondisi game sekarang."
             : "Task ini nggak nyentuh Roblox Studio. Hasilnya file di folder project."
@@ -141,7 +154,14 @@ export class CodexDirector implements Director {
             ? `Setelah brief disetujui, kamu juga yang bikin asetnya: ${can.join(" dan ")}. Isi "assets" dengan yang perlu dibuat aja.`
             : `Kamu nggak bisa bikin aset di task ini, jadi "assets" harus kosong.`
         }\nJangan nambah scope di luar permintaan.`;
-    return this.turn(task, { threadId: task.directorThread, role: ROLE, tools: { studio: task.useStudio }, prompt, schema: BRIEF_SCHEMA }, ctx);
+    return this.turn(
+      task,
+      {
+        threadId: task.directorThread, role: ROLE, tools: { studio: task.useStudio }, prompt, schema: BRIEF_SCHEMA,
+        images: task.directorThread ? [] : task.images,
+      },
+      ctx,
+    );
   }
 
   async craft(task: Task, ctx: RunContext): Promise<Craft> {
@@ -170,7 +190,7 @@ Isi "audio" dengan generation_id yang dipilih, satu per aset. Jangan tulis link.
         ? `Kerjaan ini sempat kepotong. Cek dulu apa yang udah jadi di percakapan ini dan di folder, lalu lanjutin sisanya.
 Audio yang udah di-generate jangan di-generate lagi: panggil creative_get_flow_run_status buat ngambil hasilnya.`
         : "Bikin semua aset di brief sekarang.";
-    const prompt = `Brief:\n\n${agreedBrief(task)}\n\nArah visual game:\n\n${artDirection()}\n\n${job}\n\n${rules.join("\n\n")}`;
+    const prompt = `Brief:\n\n${agreedBrief(task)}\n\nArah visual game:\n\n${readArtDirection()}\n\n${job}\n\n${rules.join("\n\n")}`;
 
     const links = new Map<string, string[]>();
     const out = await this.turn<{ report: string; files: string[]; audio: { generation_id: string; name: string }[] }>(
@@ -181,6 +201,7 @@ Audio yang udah di-generate jangan di-generate lagi: panggil creative_get_flow_r
         tools: { blender: task.useBlender, audio: task.useAudio },
         prompt,
         schema: CRAFT_SCHEMA,
+        images: task.artistThread ? [] : task.images,
         onItem: (item) => {
           if (item.type === "mcpToolCall" && item.server === ELEVEN) collectAudio(item.result, links);
         },
@@ -235,12 +256,33 @@ Selera kecil di luar brief taruh di summary.`;
     return this.turn(task, { threadId: task.directorThread, role: ROLE, tools: { studio: task.useStudio }, prompt, schema: REVIEW_SCHEMA }, ctx);
   }
 
+  async chat(input: ChatInput, ctx: RunContext): Promise<ChatAnswer> {
+    const prompt = `${input.context ? `${input.context}\n\n---\n\n` : ""}Arah visual game sekarang (ART_DIRECTION.md):
+
+${readArtDirection()}
+
+---
+
+Pesan pemilik game:
+
+${input.text}
+
+Isi "task" cuma kalau dia jelas mau sesuatu dikerjain. Isi "art_direction" cuma kalau dia minta arah visualnya disusun atau diubah. Selain itu null.`;
+    const out = await this.turn<{ reply: string; task: ChatAnswer["proposal"]; art_direction: string | null }>(
+      null,
+      { threadId: input.session, role: CHAT_ROLE, tools: { studio: true }, prompt, schema: CHAT_SCHEMA, images: input.images },
+      ctx,
+    );
+    return { text: out.reply, proposal: out.task, artDirection: out.art_direction };
+  }
+
   private async requireTools(task: Task) {
     const problems = await connectionProblems(this.codex, { blender: task.useBlender, audio: task.useAudio });
     if (problems.length) throw new Error(problems.join("\n"));
   }
 
-  private async turn<T>(task: Task, t: Turn, ctx: RunContext): Promise<T> {
+  /** `task` null buat obrolan: di situ nggak ada yang bisa dimintain izin. */
+  private async turn<T>(task: Task | null, t: Turn, ctx: RunContext): Promise<T> {
     const settings = {
       cwd: WORKSPACE,
       sandbox: "read-only",
@@ -257,6 +299,11 @@ Selera kecil di luar brief taruh di summary.`;
     ctx.remember(threadId);
     ctx.signal.throwIfAborted();
 
+    const input = [
+      { type: "text", text: t.prompt, text_elements: [] },
+      ...(t.images ?? []).map((name) => ({ type: "localImage", path: imagePath(name) })),
+    ];
+
     return new Promise<T>((resolve, reject) => {
       let turnId: string | null = null;
       let final = "";
@@ -268,14 +315,14 @@ Selera kecil di luar brief taruh di summary.`;
         finish(() => reject(new DOMException("Dihentiin", "AbortError")));
       };
       const gate = async (server: string, meta: Json) => {
-        const input = meta.tool_params ?? {};
-        const call = [...calls.values()].find((c) => c.server === server && isDeepStrictEqual(c.arguments ?? {}, input));
+        const args = meta.tool_params ?? {};
+        const call = [...calls.values()].find((c) => c.server === server && isDeepStrictEqual(c.arguments ?? {}, args));
         if (!call) return false;
-        const verdict = judge(server, call.tool, input);
-        if (verdict !== "ask") return verdict === "allow";
+        const verdict = judge(server, call.tool, args);
+        if (verdict !== "ask" || !task) return verdict === "allow";
         const paid = server === ELEVEN;
-        const note = paid ? await this.price(threadId, call.tool, input) : undefined;
-        return this.ask(task, "chatgpt", { tool: call.tool, input, note, onceOnly: paid }, ctx.signal);
+        const note = paid ? await this.price(threadId, call.tool, args) : undefined;
+        return this.ask(task, "chatgpt", { tool: call.tool, input: args, note, onceOnly: paid }, ctx.signal);
       };
       const cleanups = [
         this.codex.setGate(threadId, gate),
@@ -318,7 +365,7 @@ Selera kecil di luar brief taruh di summary.`;
       };
       ctx.signal.addEventListener("abort", interrupt);
       this.codex
-        .request("turn/start", { threadId, input: [{ type: "text", text: t.prompt, text_elements: [] }], outputSchema: t.schema })
+        .request("turn/start", { threadId, input, outputSchema: t.schema })
         .then(
           ({ turn }) => {
             turnId = turn.id;

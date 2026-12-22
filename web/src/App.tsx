@@ -1,6 +1,9 @@
 import { type FormEvent, type ReactNode, useEffect, useRef, useState } from "react";
 import Markdown from "react-markdown";
-import { type Approval, type Brief, RUNNING, type Review, type State, type Task, type TimelineEvent } from "../../shared.ts";
+import { type Approval, type Brief, CHAT, RUNNING, type Review, type State, type Task, type TimelineEvent } from "../../shared.ts";
+import { ChatView, type Draft } from "./ChatView.tsx";
+import { ImagePicker, useImages } from "./Images.tsx";
+import { useAlerts } from "./useAlerts.ts";
 import { post, useStudio } from "./useStudio.ts";
 
 const STATUS: Record<State, string> = {
@@ -28,10 +31,13 @@ export function App() {
   const [selected, setSelected] = useState<string | null>(() => location.hash.slice(1) || null);
   const { snapshot, events, online } = useStudio(selected);
   const [error, setError] = useState<string | null>(null);
+  const [draft, setDraft] = useState<Draft | null>(null);
+  const alerts = useAlerts(snapshot);
 
   const open = (id: string | null) => {
     history.replaceState(null, "", id ? `#${id}` : location.pathname);
     setError(null);
+    setDraft(null);
     setSelected(id);
   };
   const act = async (fn: () => Promise<unknown>) => {
@@ -55,7 +61,10 @@ export function App() {
     <div className="app">
       <nav className="side" aria-label="Task">
         <h1>Duo Studio</h1>
-        <button className="new" aria-current={!task || undefined} onClick={() => open(null)}>Task baru</button>
+        <button className="new" aria-current={(!task && selected !== CHAT) || undefined} onClick={() => open(null)}>Task baru</button>
+        <button className="new" aria-current={selected === CHAT || undefined} onClick={() => open(CHAT)}>
+          Obrolan{snapshot.chat.busy ? ` (${NAMES[snapshot.chat.busy]} ngejawab)` : ""}
+        </button>
         <ul>
           {snapshot.tasks.map((t) => (
             <li key={t.id}>
@@ -66,13 +75,19 @@ export function App() {
             </li>
           ))}
         </ul>
+        {alerts.canAsk && <button className="notify" onClick={alerts.ask}>Kabarin gue kalau giliran gue</button>}
       </nav>
       <main>
         {!online && <p className="alert" role="alert">Koneksi ke server putus. Nyoba nyambung lagi…</p>}
-        {task ? (
+        {selected === CHAT ? (
+          <ChatView chat={snapshot.chat} events={events} act={act} error={error} makeTask={(d) => {
+            open(null);
+            setDraft(d);
+          }} />
+        ) : task ? (
           <TaskView key={task.id} task={task} events={events} asks={asks} waiting={RUNNING.includes(task.state) && snapshot.activeTaskId !== task.id} act={act} error={error} />
         ) : (
-          <NewTask act={act} open={open} error={error} />
+          <NewTask key={draft ? "draft" : "kosong"} draft={draft} act={act} open={open} error={error} />
         )}
       </main>
     </div>
@@ -93,29 +108,31 @@ function stepsFor(t: Task) {
   return STEPS.filter((s) => (s.state !== "crafting" || assets) && (s.state !== "building" || claude));
 }
 
-const TOOLS = [
+export const TOOLS = [
   { key: "useStudio", name: "Roblox Studio", text: "Dua AI bisa baca place yang lagi kebuka. Setiap Claude mau ngubah sesuatu, dia minta izin dulu." },
   { key: "useBlender", name: "Blender", text: "ChatGPT bikin model 3D di file terpisah. Scene yang lagi lu buka nggak kesentuh." },
   { key: "useAudio", name: "ElevenLabs", text: "ChatGPT bikin SFX, musik, dan suara. Setiap generate minta izin dan nampilin perkiraan biayanya." },
 ] as const;
 
-type Act = (fn: () => Promise<unknown>) => Promise<boolean>;
+export type Act = (fn: () => Promise<unknown>) => Promise<boolean>;
 
-function NewTask({ act, open, error }: { act: Act; open: (id: string) => void; error: string | null }) {
-  const [request, setRequest] = useState("");
-  const [tools, setTools] = useState({ useStudio: false, useBlender: false, useAudio: false });
+function NewTask({ draft, act, open, error }: { draft: Draft | null; act: Act; open: (id: string) => void; error: string | null }) {
+  const [request, setRequest] = useState(draft?.request ?? "");
+  const [tools, setTools] = useState({ useStudio: draft?.useStudio ?? false, useBlender: draft?.useBlender ?? false, useAudio: draft?.useAudio ?? false });
+  const pics = useImages(draft?.images);
   const [busy, setBusy] = useState(false);
   const submit = async (e: FormEvent) => {
     e.preventDefault();
     setBusy(true);
-    await act(async () => open((await post<Task>("tasks", { request, ...tools })).id));
+    await act(async () => open((await post<Task>("tasks", { request, images: pics.images, ...tools })).id));
     setBusy(false);
   };
   return (
     <form className="compose" onSubmit={submit}>
       <label htmlFor="request">Mau bikin apa di game lu?</label>
       <p>ChatGPT nulis brief-nya dulu. Claude baru mulai setelah lu setuju.</p>
-      <textarea id="request" autoFocus rows={7} value={request} onChange={(e) => setRequest(e.target.value)} placeholder="Contoh: script pintu toko yang kebuka pelan waktu pemain deket, terus nutup lagi setelah 3 detik." />
+      <textarea id="request" autoFocus rows={7} value={request} onChange={(e) => setRequest(e.target.value)} onPaste={pics.onPaste} placeholder="Contoh: script pintu toko yang kebuka pelan waktu pemain deket, terus nutup lagi setelah 3 detik." />
+      <ImagePicker state={pics} />
       <fieldset>
         <legend>Sambungin ke</legend>
         {TOOLS.map(({ key, name, text }) => (
@@ -126,23 +143,34 @@ function NewTask({ act, open, error }: { act: Act; open: (id: string) => void; e
         ))}
       </fieldset>
       {error && <p className="alert" role="alert">{error}</p>}
-      <button className="primary" disabled={busy || !request.trim()}>Minta brief</button>
+      <button className="primary" disabled={busy || pics.busy || !request.trim()}>Minta brief</button>
     </form>
   );
+}
+
+/** Nempel di bawah sampai user sendiri yang scroll ke atas. */
+export function useStickyScroll(deps: unknown[]) {
+  const ref = useRef<HTMLDivElement>(null);
+  const pinned = useRef(true);
+  const lastTop = useRef(0);
+  const stick = () => {
+    const el = ref.current;
+    if (el && pinned.current) el.scrollTop = el.scrollHeight;
+  };
+  useEffect(stick, deps);
+  const onScroll = () => {
+    const el = ref.current!;
+    const atBottom = el.scrollHeight - el.scrollTop - el.clientHeight < 80;
+    pinned.current = atBottom || (pinned.current && el.scrollTop >= lastTop.current);
+    lastTop.current = el.scrollTop;
+  };
+  return { ref, onScroll, onLoadCapture: stick };
 }
 
 function TaskView({ task, events, asks, waiting, act, error }: {
   task: Task; events: TimelineEvent[]; asks: Approval[]; waiting: boolean; act: Act; error: string | null;
 }) {
-  const scroller = useRef<HTMLDivElement>(null);
-  // Nempel di bawah sampai user sendiri yang scroll ke atas.
-  const pinned = useRef(true);
-  const lastTop = useRef(0);
-  const stick = () => {
-    const el = scroller.current;
-    if (el && pinned.current) el.scrollTop = el.scrollHeight;
-  };
-  useEffect(stick, [events.length, asks.length, task.state]);
+  const scroll = useStickyScroll([events.length, asks.length, task.state]);
 
   const at = task.state === "stopped" || task.state === "failed" ? task.resumeState : task.state;
   const steps = stepsFor(task);
@@ -161,12 +189,7 @@ function TaskView({ task, events, asks, waiting, act, error }: {
           </li>
         ))}
       </ol>
-      <div className="lanes" ref={scroller} onScroll={(e) => {
-        const el = e.currentTarget;
-        const atBottom = el.scrollHeight - el.scrollTop - el.clientHeight < 80;
-        pinned.current = atBottom || (pinned.current && el.scrollTop >= lastTop.current);
-        lastTop.current = el.scrollTop;
-      }} onLoadCapture={stick}>
+      <div className="lanes" {...scroll}>
         <div className="heads" aria-hidden="true"><span className="chatgpt">ChatGPT, art director</span><span className="claude">Claude, programmer</span></div>
         {group(events).map((g) => <Entry key={g[0]!.id} events={g} />)}
         {RUNNING.includes(task.state) && !asks.length && (
@@ -181,7 +204,7 @@ function TaskView({ task, events, asks, waiting, act, error }: {
 }
 
 /** Tool yang berurutan dari AI yang sama digabung, biar timeline nggak penuh. */
-function group(events: TimelineEvent[]) {
+export function group(events: TimelineEvent[]) {
   const out: TimelineEvent[][] = [];
   for (const e of events) {
     const last = out.at(-1);
@@ -191,9 +214,9 @@ function group(events: TimelineEvent[]) {
   return out;
 }
 
-const NAMES = { lu: "Lu", chatgpt: "ChatGPT", claude: "Claude", app: "Duo Studio" };
+export const NAMES = { lu: "Lu", chatgpt: "ChatGPT", claude: "Claude", app: "Duo Studio" };
 
-function Entry({ events }: { events: TimelineEvent[] }) {
+export function Entry({ events }: { events: TimelineEvent[] }) {
   const e = events[0]!;
   let body: ReactNode;
   if (e.kind === "tool" && e.lane === "lu") {

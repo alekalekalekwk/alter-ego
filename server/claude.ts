@@ -1,8 +1,8 @@
-import { type CanUseTool, type Options, query } from "@anthropic-ai/claude-agent-sdk";
+import { type CanUseTool, type Options, query, type SDKUserMessage } from "@anthropic-ai/claude-agent-sdk";
 import type { Task } from "../shared.ts";
-import { type Ask, agreedBrief, type Builder, type RunContext } from "./agents.ts";
+import { type Ask, agreedBrief, type Builder, type ChatAnswer, type ChatInput, type Chatter, type RunContext } from "./agents.ts";
 import { STUDIO, STUDIO_COMMAND, STUDIO_READ_TOOLS, WORKSPACE, agentEnv } from "./config.ts";
-import { saveImage } from "./images.ts";
+import { readImage, saveImage } from "./images.ts";
 
 const ROLE = `Kamu programmer game Roblox di tim kecil. Lead art director-nya ChatGPT: dia yang nulis brief dan review hasil kamu.
 Model 3D dan audio juga dibikin ChatGPT, kamu yang masukin ke game. Jangan bikin gantinya sendiri.
@@ -38,14 +38,15 @@ export function claudeOptions(useStudio: boolean): Options {
   };
 }
 
-export class ClaudeBuilder implements Builder {
+const CHAT_ROLE = `Kamu programmer game Roblox di tim kecil. Kamu ngobrol dengan pemilik game pakai bahasa Indonesia santai, singkat dan langsung ke inti.
+Kamu satu ruang obrolan sama ChatGPT, lead art director-nya. Isi obrolan dengan ChatGPT ikut dikasih ke kamu.
+Di obrolan ini kamu cuma bisa baca file project dan Roblox Studio. Kalau ada yang perlu dikerjain, saranin bikin task, jangan ngaku udah ngerjain.
+Buat pertanyaan soal Studio, mulai dengan list_roblox_studios.`;
+
+export class ClaudeBuilder implements Builder, Chatter {
   constructor(private ask: Ask) {}
 
   async build(task: Task, ctx: RunContext): Promise<string> {
-    const abortController = new AbortController();
-    const abort = () => abortController.abort();
-    ctx.signal.addEventListener("abort", abort);
-
     const canUseTool: CanUseTool = async (tool, input, { signal }) =>
       (await this.ask(task, "claude", { tool, input, onceOnly: PERMANENT.has(tool) }, signal))
         ? { behavior: "allow", updatedInput: input }
@@ -60,52 +61,78 @@ export class ClaudeBuilder implements Builder {
       : task.report
         ? "ChatGPT baru ngubah asetnya. Pakai versi barunya, dan sesuaikan bagian kamu kalau perlu."
         : "Kerjain sekarang.";
-    const prompt = `${brief}${assets}\n\n${job}`;
+    const images = task.builderSession ? [] : (task.images ?? []);
+    const refs = images.length ? "\n\nGambar yang dilampirin itu referensi dari pemilik game." : "";
 
-    try {
-      let report = "";
-      for await (const msg of query({
-        prompt,
-        options: {
-          ...claudeOptions(task.useStudio),
-          abortController,
-          canUseTool,
-          resume: task.builderSession ?? undefined,
-        },
-      })) {
-        if (msg.type === "system" && msg.subtype === "init") {
-          ctx.remember(msg.session_id);
-          const studio = msg.mcp_servers.find((s) => s.name === STUDIO);
-          if (task.useStudio && studio?.status === "failed") throw new Error("Claude nggak bisa nyambung ke Roblox Studio.");
-        }
-        if (msg.type === "assistant" && !msg.parent_tool_use_id) {
-          for (const block of msg.message.content) {
-            if (block.type === "text" && block.text.trim()) ctx.log("message", block.text);
-            if (block.type === "tool_use") ctx.log("tool", describeTool(block.name, block.input as Record<string, unknown>));
-          }
-        }
-        if (msg.type === "user" && Array.isArray(msg.message.content)) {
-          for (const block of msg.message.content) {
-            if (block.type !== "tool_result" || !Array.isArray(block.content)) continue;
-            for (const c of block.content) {
-              if (c.type !== "image" || c.source.type !== "base64") continue;
-              const name = saveImage(c.source.data, c.source.media_type);
-              if (name) ctx.log("image", name);
-            }
-          }
-        }
-        if (msg.type === "result") {
-          if (msg.subtype !== "success") throw new Error(msg.errors.join("\n") || `Claude berhenti: ${msg.subtype}`);
-          if (msg.is_error) throw new Error(msg.result);
-          report = msg.result;
+    const report = await run(`${brief}${assets}${refs}\n\n${job}`, images, task.builderSession, { ...claudeOptions(task.useStudio), canUseTool }, ctx, task.useStudio);
+    if (!report) throw new Error("Claude selesai tanpa laporan.");
+    return report;
+  }
+
+  async chat(input: ChatInput, ctx: RunContext): Promise<ChatAnswer> {
+    const prompt = input.context ? `${input.context}\n\n---\n\nPesan pemilik game:\n\n${input.text}` : input.text;
+    const options: Options = {
+      ...claudeOptions(true),
+      tools: ["Read", "Glob", "Grep"],
+      systemPrompt: { type: "preset", preset: "claude_code", append: CHAT_ROLE },
+      permissionMode: "default",
+      canUseTool: async () => ({ behavior: "deny", message: "Obrolan cuma bisa baca. Saranin bikin task." }),
+    };
+    // Teksnya udah masuk obrolan lewat ctx.log selama Claude ngejawab.
+    await run(prompt, input.images, input.session, options, ctx);
+    return { text: "", proposal: null, artDirection: null };
+  }
+}
+
+/** Satu pesan user, dengan gambar kalau ada. */
+async function* message(text: string, images: string[]): AsyncGenerator<SDKUserMessage> {
+  const pictures = images.map((name) => {
+    const { mime, data } = readImage(name);
+    return { type: "image" as const, source: { type: "base64" as const, media_type: mime, data } };
+  });
+  yield { type: "user", parent_tool_use_id: null, message: { role: "user", content: [...pictures, { type: "text", text }] } };
+}
+
+/** Jalanin satu giliran Claude sampai selesai, balikin teks penutupnya. */
+async function run(text: string, images: string[], session: string | null, options: Options, ctx: RunContext, needStudio = false): Promise<string> {
+  const abortController = new AbortController();
+  const abort = () => abortController.abort();
+  ctx.signal.addEventListener("abort", abort);
+  try {
+    let report = "";
+    const prompt = images.length ? message(text, images) : text;
+    for await (const msg of query({ prompt, options: { ...options, abortController, resume: session ?? undefined } })) {
+      if (msg.type === "system" && msg.subtype === "init") {
+        ctx.remember(msg.session_id);
+        const studio = msg.mcp_servers.find((s) => s.name === STUDIO);
+        if (needStudio && studio?.status === "failed") throw new Error("Claude nggak bisa nyambung ke Roblox Studio.");
+      }
+      if (msg.type === "assistant" && !msg.parent_tool_use_id) {
+        for (const block of msg.message.content) {
+          if (block.type === "text" && block.text.trim()) ctx.log("message", block.text);
+          if (block.type === "tool_use") ctx.log("tool", describeTool(block.name, block.input as Record<string, unknown>));
         }
       }
-      ctx.signal.throwIfAborted();
-      if (!report) throw new Error("Claude selesai tanpa laporan.");
-      return report;
-    } finally {
-      ctx.signal.removeEventListener("abort", abort);
+      if (msg.type === "user" && Array.isArray(msg.message.content)) {
+        for (const block of msg.message.content) {
+          if (block.type !== "tool_result" || !Array.isArray(block.content)) continue;
+          for (const c of block.content) {
+            if (c.type !== "image" || c.source.type !== "base64") continue;
+            const name = saveImage(c.source.data, c.source.media_type);
+            if (name) ctx.log("image", name);
+          }
+        }
+      }
+      if (msg.type === "result") {
+        if (msg.subtype !== "success") throw new Error(msg.errors.join("\n") || `Claude berhenti: ${msg.subtype}`);
+        if (msg.is_error) throw new Error(msg.result);
+        report = msg.result;
+      }
     }
+    ctx.signal.throwIfAborted();
+    return report;
+  } finally {
+    ctx.signal.removeEventListener("abort", abort);
   }
 }
 

@@ -1,9 +1,8 @@
 import { randomUUID } from "node:crypto";
 import { type Approval, type Asker, MAX_AUTO_REVISIONS, RUNNING, type Snapshot, type State, type Task, type TimelineEvent } from "../shared.ts";
 import type { Ask, Builder, Director, RunContext } from "./agents.ts";
+import { BadAction } from "./errors.ts";
 import type { Store } from "./store.ts";
-
-export class BadAction extends Error {}
 
 const needsClaude = (t: Task) => t.brief?.needs_claude !== false || !wantsAssets(t);
 const wantsAssets = (t: Task) => (t.useBlender || t.useAudio) && (t.brief?.assets?.length ?? 0) > 0;
@@ -39,7 +38,7 @@ export class Flow {
     private hooks: { changed: () => void; event: (e: TimelineEvent) => void; saved?: (t: Task) => void },
   ) {}
 
-  snapshot(): Snapshot {
+  snapshot(): Omit<Snapshot, "chat"> {
     return {
       tasks: this.store.tasks(),
       approvals: [...this.approvals.values()].map(({ settle: _, ...a }) => a),
@@ -47,16 +46,17 @@ export class Flow {
     };
   }
 
-  create(request: string, tools: Pick<Task, "useStudio" | "useBlender" | "useAudio">): Task {
+  create(request: string, tools: Pick<Task, "useStudio" | "useBlender" | "useAudio">, images: string[] = []): Task {
     const text = request.trim();
     if (!text) throw new BadAction("Permintaannya masih kosong.");
     const now = Date.now();
     const task = this.store.save({
-      id: randomUUID().slice(0, 8), title: text.split("\n")[0]!.slice(0, 60), request: text, ...tools,
+      id: randomUUID().slice(0, 8), title: text.split("\n")[0]!.slice(0, 60), request: text, images, ...tools,
       state: "briefing", resumeState: null, brief: null, review: null, report: null, craft: null, note: null, assetNote: null, ownerNotes: [], round: 0,
       directorThread: null, artistThread: null, builderSession: null, error: null, createdAt: now, updatedAt: now,
     });
     this.log(task.id, "lu", "message", text);
+    for (const name of images) this.log(task.id, "lu", "image", name);
     this.enqueue(task.id);
     return task;
   }

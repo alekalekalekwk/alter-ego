@@ -10,7 +10,13 @@ pnpm dev
 
 Buka http://localhost:4317. Codex dan Claude Code harus udah login di Mac ini. Kalau mau pakai Studio, buka dulu place-nya.
 
-## Alur
+## Obrolan
+
+Ngobrol sama ChatGPT atau Claude di satu tempat. AI yang satu otomatis dikasih isi obrolan lu dengan yang lain, jadi nggak perlu copy paste. Lu juga bisa nempel gambar.
+
+Obrolan cuma bisa baca, jadi tetap bisa dipakai waktu ada task yang jalan. ChatGPT bisa ngusulin task atau arah visual baru, dan lu yang mutusin dipakai atau nggak.
+
+## Alur task
 
 1. Lu nulis permintaan.
 2. ChatGPT nulis brief. **Lu setujui atau minta ubah.**
@@ -32,7 +38,7 @@ Buka http://localhost:4317. Codex dan Claude Code harus udah login di Mac ini. K
 | ElevenLabs | Minta izin tiap generate, dengan perkiraan biaya | Nggak bisa |
 | Upload ke Roblox | Nggak bisa | Minta izin satu-satu, karena permanen |
 
-Cuma satu AI yang jalan di satu waktu, jadi dua-duanya nggak pernah megang Studio barengan.
+Cuma satu tahap task yang jalan di satu waktu, jadi dua AI nggak pernah ngubah game barengan.
 
 "Izinin selama task ini" berlaku buat semua pemakaian tool itu sampai task selesai. Buat `execute_luau`, itu artinya kode apa pun, jadi pakai seperlunya.
 
@@ -49,13 +55,13 @@ codex mcp login elevencreative
 
 ## Isi folder
 
-- `workspace/ART_DIRECTION.md`: gaya game lu. ChatGPT baca ini setiap bikin brief baru.
+- `workspace/ART_DIRECTION.md`: gaya game lu. ChatGPT baca ini setiap bikin brief baru. Versi lamanya disimpan di `data/art-direction/`.
 - `workspace/tasks/<id>/`: brief dan review tiap task.
 - `workspace/assets/<id>/`: model, preview, dan audio tiap task.
-- `data/`: riwayat dan screenshot. Nggak masuk Git.
-- `server/flow.ts`: alur kerja. `server/director.ts` dan `server/claude.ts`: kerjaan tiap AI. `server/policy.ts`: aturan izin ChatGPT.
+- `data/`: riwayat, obrolan, dan gambar.
+- `server/flow.ts`: alur kerja. `server/director.ts` dan `server/claude.ts`: kerjaan tiap AI. `server/policy.ts`: aturan izin ChatGPT. `server/chat.ts`: obrolan.
 
-Isi `workspace/` nggak masuk Git, kecuali `ART_DIRECTION.md`.
+`workspace/` dan `data/` nggak masuk Git.
 
 ## Pengaturan
 

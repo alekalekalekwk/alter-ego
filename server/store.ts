@@ -12,6 +12,7 @@ export class Store {
       CREATE TABLE IF NOT EXISTS events (
         id INTEGER PRIMARY KEY AUTOINCREMENT, task_id TEXT NOT NULL,
         lane TEXT NOT NULL, kind TEXT NOT NULL, text TEXT NOT NULL, at INTEGER NOT NULL);
+      CREATE TABLE IF NOT EXISTS kv (key TEXT PRIMARY KEY, json TEXT NOT NULL);
       CREATE INDEX IF NOT EXISTS events_task ON events (task_id, id);
     `);
   }
@@ -23,6 +24,23 @@ export class Store {
         this.save({ ...t, state: "stopped", resumeState: t.state, error: "App ditutup waktu task ini jalan." });
       }
     }
+  }
+
+  get<T>(key: string): T | undefined {
+    const row = this.db.prepare("SELECT json FROM kv WHERE key = ?").get(key);
+    return row && JSON.parse(String(row.json));
+  }
+
+  set(key: string, value: unknown) {
+    this.db
+      .prepare("INSERT INTO kv VALUES (?, ?) ON CONFLICT (key) DO UPDATE SET json = excluded.json")
+      .run(key, JSON.stringify(value));
+  }
+
+  event(id: number): TimelineEvent | undefined {
+    return this.db
+      .prepare("SELECT id, task_id AS taskId, lane, kind, text, at FROM events WHERE id = ?")
+      .get(id) as unknown as TimelineEvent | undefined;
   }
 
   tasks(): Task[] {
