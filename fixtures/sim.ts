@@ -4,6 +4,7 @@
  *
  * Ubah `sim.json` di folder data buat nyoba target pindah atau biaya naik waktu izin lagi kebuka.
  */
+import { createHash } from "node:crypto";
 import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import type { Brief, Criterion, Role, StagePlan, Task, VerifySpec } from "../shared.ts";
@@ -31,7 +32,7 @@ print("selesai")
 
 const { start } = await import("../server/app.ts");
 const { Roles } = await import("../server/roles.ts");
-const { saveUpload } = await import("../server/images.ts");
+const { imagePath, saveUpload } = await import("../server/images.ts");
 const { DATA, WORKSPACE } = await import("../server/config.ts");
 
 const world = () => ({ place: "Danau uji", mode: "Edit", credits: 120, ...(existsSync(`${DATA}/sim.json`) ? JSON.parse(readFileSync(`${DATA}/sim.json`, "utf8")) : {}) });
@@ -276,19 +277,26 @@ function judge(task: Task, id: string) {
   return { verdict: "pass" as const, headline: HEAD[id] ?? "Beres.", summary: s.report!, checks: task.brief!.criteria.map((c) => said(c.id, "pass", s.report!)), corrections: [], recommendation };
 }
 
+/** Bukti gambar mana yang beneran sampai, dari isi filenya. */
+const looked = (images: string[]) => images.map((n) => createHash("sha256").update(readFileSync(imagePath(n))).digest("hex").slice(0, 8)).join(", ");
 const answer = (more: Partial<ChatAnswer>): ChatAnswer => ({ reply: "", title: null, topic: null, consult: null, task: null, decisions: [], art_direction: null, ...more });
 const agents: Agents = {
   workers: {} as Agents["workers"],
   coordinator: {
-    async chat({ text, context }, ctx) {
+    async chat({ text, context, images }, ctx) {
       ctx.remember("sim");
       await wait(600, ctx.signal);
+      if (text.startsWith("Jawaban dari Astra")) return answer({ reply: `Astra udah lihat gambarnya. ${text.split("\n\n")[1]}` });
       if (text.startsWith("Jawaban dari")) return answer({ reply: "Kita uji dua momen: waktu pemain mulai curiga sama cara jalannya, dan waktu dia tahu harus menjauh. Badan bungkuk versi B dipertahanin.", decisions: [{ text: "Pakai versi B: badan bungkuk, topi lebar, marker Hit di detik 2,0.", project: false }] });
       if (/^tulis persis:/i.test(text)) {
         const reply = text.replace(/^tulis persis:\s*/i, "");
         for (let i = 40; i < reply.length; i += 40) ctx.partial?.(reply.slice(0, i)), await wait(80, ctx.signal);
         return answer({ reply, title: "Contoh isi pesan" });
       }
+      const known = /tasks\/([0-9a-f]{8})/.exec(context)?.[1];
+      if (/\blanjut/i.test(text) && known) return answer({ reply: "Oke, gua minta app lanjutin.", control: { action: "resume", task: known } });
+      if (/astra/i.test(text)) return answer({ reply: images.length ? `Gua nerima ${images.length} gambar: ${looked(images)}.` : "", consult: { role: "astra", question: "Kritik gambar ini dari sisi bentuk." }, attach: [...context.matchAll(/^\[(\d+)\] sebelumnya/gm)].map((m) => Number(m[1])) });
+      if (images.length) return answer({ reply: `Gua nerima ${images.length} gambar: ${looked(images)}.` });
       const kind = /^(gimana|menurut|apa|kenapa)/i.test(text.trim()) ? null : topicOf(text);
       const [title, topic] = kind ? TOPIC[kind]! : [null, null];
       if (kind) return answer({ reply: "Siap. Gua susun brief-nya, nanti lu tinggal setujui.", title, topic, task: { request: text } });
@@ -296,10 +304,15 @@ const agents: Agents = {
       if (/arah visual/i.test(text)) return answer({ reply: "Ini usulannya. Cek bedanya dulu sebelum dipakai.", art_direction: "# Arah visual\n\n- Mood: danau sepi, ancaman pelan\n- Palet warna: hijau tua, biru malam, cahaya lentera\n- Yang harus dihindari: neon dan darah berlebihan\n" });
       return answer({ reply: context.includes("Keputusan yang dikunci owner:\n- ") ? `Yang gua pegang sekarang:\n\n${context.split("Keputusan yang dikunci owner:\n")[1]!.split("\n\n")[0]}` : "Belum ada keputusan yang dikunci di topik ini. Mau mulai dari mana?" });
     },
-    async plan(task, { request, problems }, ctx) {
+    async plan(task, { request, problems, context }, ctx) {
       await wait(1_200, ctx.signal);
       if (problems.length) throw new Error(problems.join(" "));
       const b = (BRIEFS[topicOf(task.request) ?? "lampu"] ?? BRIEFS.lampu!)(task.request);
+      if (/Yang dibawa dari task sebelumnya/.test(context)) {
+        const kept = new Set([...(context.split("#### Kriteria yang udah lulus")[1]?.split("####")[0] ?? "").matchAll(/^- \[(.+?)\]/gm)].map((m) => m[1]!));
+        const stages = b.stages.map((s) => ({ ...s, criteria: s.criteria.filter((c) => !kept.has(c)) })).filter((s) => s.criteria.length);
+        return { ...b, title: `${b.title} lanjutan`, context_summary: "Nerusin task lama.", stages: stages.length ? stages : b.stages };
+      }
       return task.briefVersion ? { ...b, limits: [...b.limits, `Catatan owner: ${request.split("\n\n")[1]}`] } : b;
     },
     async review(task, s, _prompt, ctx) {
@@ -311,7 +324,7 @@ const agents: Agents = {
 const worker: Worker = {
   status: async (r: Role) => (world().off?.includes(r.id) ? { state: "unavailable", note: "Login-nya udah nggak berlaku (simulasi)." } : { state: "ready", note: "" }),
   work: build,
-  consult: async ({ role }, ctx) => (await wait(900, ctx.signal), role.id === "horror" ? "Uji dua momen. Kapan pemain curiga sama cara jalannya? Kapan dia tahu harus menjauh? Rekam dari jarak 12 stud sampai dia berbalik." : `Bisa. Ini jawaban contoh dari ${role.name}.`),
+  consult: async ({ role, images }, ctx) => (ctx.remember(`sim-${role.id}`), await wait(900, ctx.signal), images.length ? `Gua nerima ${images.length} gambar: ${looked(images)}.` : role.id === "horror" ? "Uji dua momen. Kapan pemain curiga sama cara jalannya? Kapan dia tahu harus menjauh? Rekam dari jarak 12 stud sampai dia berbalik." : `Bisa. Ini jawaban contoh dari ${role.name}.`),
   transcript: async () => ({ title: "Chat lama", at: 0, lines: [], partial: false }),
   oldChats: async () => [{ id: "contoh", title: "Chat lama contoh", folder: "/simulasi", at: Date.now() }],
   adopt: async (_id, role) => ({ session: "sim", title: "Chat lama contoh", lines: [{ lane: "lu", text: "Warna atapnya apa?" }, { lane: role.id, text: "Merah bata." }] }),

@@ -1,9 +1,10 @@
-import type { Brief, Capability, Role, StagePlan } from "../shared.ts";
+import type { Brief, Capability, Criterion, Role, StagePlan } from "../shared.ts";
 
+export const sameText = (a: string, b: string) => a.replace(/\s+/g, " ").trim().toLowerCase() === b.replace(/\s+/g, " ").trim().toLowerCase();
 const ID = /^[a-z0-9][a-z0-9-]{0,23}$/;
 
 /** Rencana dari ChatGPT cuma usulan. App yang mutusin dia bisa dijalanin atau nggak. */
-export function checkPlan(raw: Brief, roles: Role[]): { brief: Brief; problems: string[] } {
+export function checkPlan(raw: Brief, roles: Role[], carried: Pick<Criterion, "id" | "text">[] = []): { brief: Brief; problems: string[] } {
   const problems: string[] = [];
   const byId = new Map(roles.map((r) => [r.id, r]));
   const criteria = new Set(raw.criteria.map((c) => c.id));
@@ -23,7 +24,9 @@ export function checkPlan(raw: Brief, roles: Role[]): { brief: Brief; problems: 
     for (const n of s.needs) if (!ids.has(n)) problems.push(`Tahap ${s.id} butuh tahap "${n}" yang nggak ada.`);
     for (const c of s.criteria) if (!criteria.has(c)) problems.push(`Tahap ${s.id} nunjuk kriteria "${c}" yang nggak ada.`);
   }
-  const loose = [...criteria].filter((c) => !raw.stages.some((s) => s.criteria.includes(c)));
+  // Yang udah lulus di task sebelumnya boleh nggak punya tahap, asal isinya beneran kriteria yang sama.
+  const kept = new Set(raw.criteria.filter((c) => carried.some((k) => k.id === c.id && sameText(k.text, c.text))).map((c) => c.id));
+  const loose = [...criteria].filter((c) => !kept.has(c) && !raw.stages.some((s) => s.criteria.includes(c)));
   if (loose.length) problems.push(`Kriteria tanpa tahap: ${loose.join(", ")}.`);
 
   // Urutin supaya yang dibutuhin selalu duluan. Sisa yang nggak kebagian berarti muter.

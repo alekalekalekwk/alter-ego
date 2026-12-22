@@ -1,10 +1,10 @@
 import { refsIn } from "../refs.ts";
-import { type Activity, type ContextPack, COORDINATOR, RUNNING, type EventMeta, type Lane, type Role, STATE_LABEL, tally, type Task, type Thread, type TimelineEvent, type ThreadNote, type VisualProposal } from "../shared.ts";
+import { type Activity, type ContextPack, COORDINATOR, MAX_IMAGES, needs, nextStep, RUNNING, successor, type EventMeta, type Lane, type Role, STATE_LABEL, tally, type Task, type Thread, type TimelineEvent, type ThreadNote, type VisualProposal } from "../shared.ts";
 import type { Agents, RunContext } from "./agents.ts";
 import { Access, pathsOf } from "./access.ts";
 import { BadAction } from "./errors.ts";
 import { redact } from "./facts.ts";
-import { intentOf } from "./intent.ts";
+import { intentOf, wantsOn } from "./intent.ts";
 import type { Flow } from "./flow.ts";
 import type { Recall } from "./recall.ts";
 import { decisionList, locked } from "./memory.ts";
@@ -17,6 +17,8 @@ interface Memory {
   session: string | null;
   /** Event terakhir yang udah diketahui peran ini. */
   seen: number;
+  /** Gambar owner yang udah dilihat sesi ini. */
+  shown?: string[];
   /** Buat cabang: lanjut dari sesi lama sampai giliran ini. */
   from?: { session: string; turn: string } | null;
 }
@@ -137,9 +139,10 @@ export class Chat {
     for (const name of images) this.log(thread.id, "lu", "image", name);
     if (message) this.log(thread.id, "lu", "message", message);
     this.store.saveThread({ ...thread, archived: false, deletedAt: null, updatedAt: Date.now() });
-    if (this.answered(thread, role, message, images)) {
+    const answered = this.answered(thread, role, message, images);
+    if (answered) {
       this.hooks.changed();
-      return { threadId: thread.id, done: Promise.resolve() };
+      return { threadId: thread.id, done: answered.finally(() => this.hooks.changed()) };
     }
     const upTo = this.last(thread.id);
     const done = this.line(thread.id, async () => {
@@ -152,35 +155,42 @@ export class Chat {
   }
 
   /** Yang bisa dijawab dari data app dijawab langsung, tanpa manggil model dan tanpa ganggu worker. */
-  private answered(thread: Thread, role: Role, text: string, images: string[]): boolean {
-    if (!text || images.length) return false;
+  private answered(thread: Thread, role: Role, text: string, images: string[]): Promise<void> | null {
+    if (!text) return null;
     const intent = intentOf(text);
+    if (images.length && intent !== "change") return null;
+    const now = Promise.resolve();
     const team = this.team();
     const run = this.flow.state().run;
     // Di obrolan ChatGPT, yang ditanya worker yang lagi jalan buat obrolan itu.
     const about = thread.role ?? (run && this.store.task(run.taskId)?.threadId === thread.id ? run.role : null);
     const a = about ? team[about] : undefined;
-    if (!about || !a) return false;
+    if (!about || !a) return null;
     const meta = (more: Partial<EventMeta> = {}): EventMeta => ({ room: thread.role ?? null, from: "app", to: "lu", type: "step", taskId: a.task?.id ?? null, stage: a.task?.stage || null, attempt: a.task?.attempt ?? null, topic: a.task?.topic ?? null, threadId: thread.id, artifacts: [], status: null, ...more });
-    if (intent === "status" && (thread.role || a.state !== "ready")) {
+    if (intent === "status" && (thread.role || a.state !== "available")) {
       this.log(thread.id, "app", "status", statusText(this.store, this.name(about), a), meta());
-      return true;
+      return now;
     }
     if (intent === "preview" && thread.role) {
       const made = this.latest(role.id);
-      if (!made) return false;
+      if (!made) return null;
       this.log(thread.id, "app", "status", `Hasil terakhir ${role.name} dari task "${made.task.title}", tahap ${made.stage}, percobaan ${made.attempt}.`, meta({ taskId: made.task.id, stage: made.stage, attempt: made.attempt, artifacts: made.ids }));
-      return true;
+      return now;
     }
-    if (!thread.role || (intent !== "stop" && intent !== "change")) return false;
-    const live = a.task && !["done", "cancelled"].includes(this.store.task(a.task.id)?.state ?? "done") ? a.task.id : null;
+    if (thread.role && intent === "continue") {
+      const own = this.store.tasks().filter((t) => !t.archivedAt && t.stages.some((s) => s.role === role.id)).sort((x, y) => y.updatedAt - x.updatedAt);
+      const t = own.find((x) => x.id === run?.taskId) ?? own[0];
+      return t ? this.advance(thread.id, t.id, true) : null;
+    }
+    if (!thread.role || (intent !== "stop" && intent !== "change")) return null;
+    const live = this.store.tasks().find((t) => (a.task ? t.id === a.task.id : !t.archivedAt && t.stages.some((s) => s.role === role.id)) && !["done", "cancelled"].includes(t.state))?.id ?? null;
     if (intent === "stop") {
-      if (run?.role !== role.id) return false;
+      if (run?.role !== role.id) return null;
       this.log(thread.id, "app", "intent", JSON.stringify({ intent, text, taskId: run.taskId }), meta());
-      return true;
+      return now;
     }
-    this.log(thread.id, "app", "intent", JSON.stringify({ intent, text, taskId: live }), meta());
-    return false;
+    this.log(thread.id, "app", "intent", JSON.stringify({ intent, text, taskId: live, images }), meta());
+    return null;
   }
 
   private latest(role: string) {
@@ -197,15 +207,15 @@ export class Chat {
     const thread = this.store.thread(threadId);
     if (!thread || e?.taskId !== threadId || e.kind !== "intent") throw new BadAction("Pilihannya nggak ketemu.");
     if (this.store.get(`chose:${eventId}`)) throw new BadAction("Ini udah dijawab.");
-    const { text, taskId } = JSON.parse(e.text) as { text: string; taskId: string | null };
+    const { text, taskId, images = [] } = JSON.parse(e.text) as { text: string; taskId: string | null; images?: string[] };
     if (what !== "talk" && what !== "task" && !taskId) throw new BadAction("Nggak ada task yang lagi jalan.");
-    if (what === "note") this.flow.note(taskId!, text, thread.role ?? COORDINATOR);
-    if (what === "scope") this.flow.rescope(taskId!, text, thread.role ?? COORDINATOR);
+    if (what === "note") this.flow.note(taskId!, text, thread.role ?? COORDINATOR, images);
+    if (what === "scope") this.flow.rescope(taskId!, text, thread.role ?? COORDINATOR, images);
     if (what === "pause") this.flow.pause(taskId!, true);
     if (what === "stop") this.flow.stop(taskId!);
     if (what === "resume") this.flow.resume(taskId!);
     // Task baru selalu mulai dari brief ChatGPT, dan antre di belakang yang lagi jalan.
-    if (what === "task") this.flow.create(this.main(), text);
+    if (what === "task") this.flow.create(this.main(), text, images);
     this.store.set(`chose:${eventId}`, what);
     this.hooks.event(this.store.patchMeta(eventId, { detail: what })!);
     this.hooks.changed();
@@ -317,9 +327,13 @@ export class Chat {
       if (role.id === COORDINATOR) await this.coordinate(threadId, text, images, context, signal, again, asked);
       else {
         const memory = await this.recall(threadId, role, text);
-        const answer = await this.consult(threadId, role, `${[context, memory?.text].filter(Boolean).join("\n\n")}\n\n---\n\nPesan owner:\n\n${text}`, images, signal);
+        const seen = this.memory(threadId, role.id);
+        // Gambar yang dikirim owner sebelum peran ini ikut ngobrol tetap kebawa, jadi dia lihat hal yang sama.
+        const older = seen.session ? [] : this.gallery(threadId).slice(-3).map((g) => g.name).filter((n) => !images.includes(n));
+        const pics = [...older, ...images].slice(-MAX_IMAGES);
+        const answer = await this.consult(threadId, role, `${[context, memory?.text].filter(Boolean).join("\n\n")}\n\n---\n\n${older.length ? `${older.length} gambar pertama dikirim owner sebelumnya di obrolan ini.\n\n` : ""}Pesan owner:\n\n${text}`, pics, signal);
         this.log(threadId, role.id, "message", answer);
-        this.save(threadId, role.id, { ...this.memory(threadId, role.id), seen: asked });
+        this.save(threadId, role.id, { ...this.memory(threadId, role.id), seen: asked, shown: [...(this.memory(threadId, role.id).shown ?? []), ...pics] });
       }
     } catch (e) {
       if (signal.aborted) this.log(threadId, "app", "message", "Jawaban dihentiin.");
@@ -336,7 +350,9 @@ export class Chat {
     const pack = await this.recall(threadId, this.roles.coordinator(), text);
     signal.throwIfAborted();
     const wantNote = this.wantNote(threadId);
-    let ask = { text, images, context: [context, pack?.text, wantNote && "Obrolan ini udah panjang. Isi \"note\" dengan ringkasan terbaru dan pertanyaan yang belum terjawab."].filter(Boolean).join("\n\n") };
+    const gallery = this.gallery(threadId);
+    const sent = (attach: number[] | undefined) => [...new Set([...images, ...(attach ?? []).flatMap((n) => gallery[n - 1]?.name ?? [])])].slice(0, MAX_IMAGES);
+    let ask = { text, images, context: [context, gallery.length > 0 && `Gambar di obrolan ini:\n${gallery.map((g, i) => `[${i + 1}] ${images.includes(g.name) ? "di pesan ini" : "sebelumnya"}${g.about ? `, bareng pesan "${g.about}"` : ""}`).join("\n")}`, pack?.text, wantNote && "Obrolan ini udah panjang. Isi \"note\" dengan ringkasan terbaru dan pertanyaan yang belum terjawab."].filter(Boolean).join("\n\n") };
     for (let round = 0; ; round++) {
       const upTo = round ? this.last(threadId) : asked;
       const memory = this.memory(threadId, COORDINATOR);
@@ -370,13 +386,15 @@ export class Chat {
             room: role.id, from: type === "question" ? COORDINATOR : role.id, to: type === "question" ? role.id : COORDINATOR, type, taskId: null, stage: null, attempt: null,
             topic: this.store.thread(threadId)?.topic ?? null, threadId, artifacts: [], status: "sent",
           });
-          const asked = this.log(threadId, COORDINATOR, "internal", `Ke ${role.name}: ${consult.question}`, meta("question"));
+          const known = this.memory(threadId, role.id);
+          const pics = sent(out.attach).filter((n) => !(known.session && known.shown?.includes(n)));
+          const asked = this.log(threadId, COORDINATOR, "internal", `Ke ${role.name}: ${consult.question}`, { ...meta("question"), ...(pics.length && { images: pics }) });
           const upTo = this.last(threadId);
           const memory = await this.recall(threadId, role, consult.question);
-          answer = await this.consult(threadId, role, `${[this.context(this.store.thread(threadId)!, role), memory?.text].filter(Boolean).join("\n\n")}\n\n---\n\nChatGPT nanya buat ngebantu owner:\n\n${consult.question}`, [], signal);
+          answer = await this.consult(threadId, role, `${[this.context(this.store.thread(threadId)!, role), memory?.text].filter(Boolean).join("\n\n")}\n\n---\n\nChatGPT nanya buat ngebantu owner:\n\n${consult.question}${pics.length ? `\n\n${pics.length} gambar dari owner ikut dilampirin. Lihat langsung isinya.` : ""}`, pics, signal);
           this.store.patchMeta(asked.id, { status: "delivered" });
           this.log(threadId, role.id, "internal", answer, { ...meta("answer"), status: "delivered" });
-          this.save(threadId, role.id, { ...this.memory(threadId, role.id), seen: upTo });
+          this.save(threadId, role.id, { ...this.memory(threadId, role.id), seen: upTo, shown: [...(this.memory(threadId, role.id).shown ?? []), ...pics] });
           this.setLane(threadId, COORDINATOR);
         }
         ask = { text: `Jawaban dari ${role?.name ?? consult.role}:\n\n${answer}\n\nLanjutin jawaban kamu ke owner.`, images: [], context: "" };
@@ -392,20 +410,26 @@ export class Chat {
         this.store.set("visual:proposal", { text: out.art_direction, from: "ChatGPT", reason: "Diusulin di obrolan", at: Date.now() } satisfies VisualProposal);
         this.log(threadId, COORDINATOR, "art_direction", out.art_direction);
       }
-      if (out.control) this.control(threadId, out.control);
-      if (out.task) this.flow.create(threadId, out.task.request, images);
+      if (out.control) await this.control(threadId, out.control, wantsOn(text));
+      if (out.task) this.flow.create(threadId, out.task.request, sent(out.attach));
       return;
     }
   }
 
-  /** Perintah terstruktur dari ChatGPT. Jeda selalu aman, jadi langsung dijalanin. Sisanya nunggu klik owner. */
-  private control(threadId: string, c: { action: "pause" | "resume" | "stop"; task: string }) {
-    const t = this.store.task(c.task);
+  /**
+   * Perintah terstruktur dari ChatGPT. Jeda selalu aman, jadi langsung dijalanin. Lanjut dijalanin kalau pesan
+   * owner-nya sendiri emang nyuruh lanjut, dan selain itu nunggu klik.
+   */
+  private async control(threadId: string, c: { action: "pause" | "resume" | "stop"; task: string }, sure: boolean) {
+    const id = /[0-9a-f]{8}/.exec(c.task)?.[0] ?? c.task;
+    const here = this.store.tasks().filter((x) => x.threadId === threadId && !x.archivedAt).sort((a, b) => b.updatedAt - a.updatedAt);
+    // Id yang salah ketik nggak bikin mentok: yang dipakai task terakhir di obrolan ini, dan nunggu klik owner.
+    const t = this.store.task(id) ?? here[0];
     const say = (text: string) => void this.log(threadId, "app", "status", text);
-    if (!t) return say(`ChatGPT minta ${c.action} buat task "${c.task}", tapi task itu nggak ada.`);
-    if (c.action !== "pause") {
-      const can = c.action === "stop" ? RUNNING.includes(t.state) : ["stopped", "failed", "held"].includes(t.state);
-      return can ? void this.log(threadId, "app", "intent", JSON.stringify({ intent: "control", action: c.action, text: t.title, taskId: t.id })) : say(`${t.title} nggak bisa di-${c.action} dari kondisinya sekarang.`);
+    if (!t) return say("Belum ada task di obrolan ini. Ceritain aja maunya apa, nanti ChatGPT bikinin brief-nya.");
+    if (c.action === "resume") return this.advance(threadId, t.id, sure && t.id === id);
+    if (c.action === "stop") {
+      return RUNNING.includes(t.state) ? void this.log(threadId, "app", "intent", JSON.stringify({ intent: "control", action: c.action, text: t.title, taskId: t.id })) : say(`**${t.title}** emang lagi nggak jalan. ${nextStep(t).say}`);
     }
     try {
       this.flow.pause(t.id, true);
@@ -413,6 +437,51 @@ export class Chat {
     } catch (e) {
       say(`${t.title} nggak dijeda. ${e instanceof Error ? e.message : e}`);
     }
+  }
+
+  /** Owner minta lanjut. Bentuknya tergantung kondisi task, dan selalu ada langkah berikutnya yang bisa diklik. */
+  private async advance(threadId: string, taskId: string, sure: boolean) {
+    const t = this.store.task(taskId)!;
+    const next = nextStep(t);
+    const say = (text: string) => void this.log(threadId, "app", "status", text);
+    const offer = (note = "") => void this.log(threadId, "app", "intent", JSON.stringify({ intent: "next", taskId, text: t.title, state: t.state, note }));
+    const go = (done: string) => {
+      try {
+        this.flow.resume(taskId);
+        say(done);
+      } catch (e) {
+        offer(e instanceof Error ? e.message : String(e));
+      }
+    };
+    if (next.kind === "running") {
+      const { run, queue, activeTaskId } = this.flow.state();
+      const who = run?.taskId === taskId ? run.role : null;
+      const other = activeTaskId && activeTaskId !== taskId ? this.store.task(activeTaskId)?.title : null;
+      if (who) return say(`**${t.title} udah jalan, jadi nggak dimulai dua kali.**\n\n${statusText(this.store, this.name(who), this.team()[who]!)}`);
+      return say(queue.includes(taskId) ? `**${t.title} lagi antre.**${other ? ` Jalan sendiri begitu "${other}" kelar.` : ""}` : `**${t.title} lagi disiapin.** Nggak perlu dilanjutin lagi.`);
+    }
+    if (next.kind === "resume" && sure) return go(`**${t.title} dilanjutin** dari tahap yang sama. Aksi yang udah jalan nggak diulang.`);
+    if (next.kind === "blocked") {
+      const { clear, text } = await this.flow.recheck(taskId);
+      return clear && sure ? go(`**Kendalanya udah dicek lagi.** ${text} ${t.title} dilanjutin.`) : offer(text);
+    }
+    offer();
+  }
+
+  /** Gambar yang dikirim owner di obrolan ini, urut dari yang lama. */
+  private gallery(threadId: string): { name: string; about: string }[] {
+    const events = this.store.events(threadId);
+    return events.flatMap((e, i) => {
+      if (e.kind !== "image" || e.lane !== "lu") return [];
+      const said = events.slice(i + 1).find((x) => x.kind !== "image");
+      return [{ name: e.text, about: said?.lane === "lu" && said.kind === "message" ? said.text.replace(/\s+/g, " ").slice(0, 80) : "" }];
+    }).slice(-20);
+  }
+
+  /** Gambar yang dikirim bareng satu pesan owner. */
+  imagesOf(threadId: string, eventId: number): string[] {
+    const events = this.store.events(threadId);
+    return imagesBefore(events, events.findIndex((e) => e.id === eventId));
   }
 
   private consult(threadId: string, role: Role, prompt: string, images: string[], signal: AbortSignal) {
@@ -504,7 +573,7 @@ export class Chat {
       .join("\n\n")
       .slice(-MAX_CONTEXT);
     const own = this.store.tasks().filter((t) => (thread.role ? t.stages.some((s) => s.role === thread.role) : t.threadId === thread.id));
-    const tasks = own.slice(0, thread.role ? 5 : 10).map(describeTask).join("\n");
+    const tasks = own.slice(0, thread.role ? 5 : 10).map((t) => describeTask(t, successor(this.store.tasks(), t.id))).join("\n");
     // Chat peran ikut keputusan dari topik kerjaan yang lagi dia pegang.
     const from = (thread.role && own.find((t) => !["done", "cancelled"].includes(t.state))?.threadId) || thread.id;
     const topics = [...new Set(this.store.threads().flatMap((t) => t.topic ?? []))];
@@ -516,9 +585,17 @@ export class Chat {
       note && `Ringkasan obrolan ini:\n${note.summary}${note.open.length ? `\nBelum terjawab:\n${note.open.map((q) => `- ${q}`).join("\n")}` : ""}`,
       missed && `Obrolan yang belum kamu lihat:\n\n${missed}`,
       tasks && `${thread.role ? "Task yang kamu pegang" : "Task di obrolan ini"}:\n${tasks}`,
+      role.id === COORDINATOR && this.asking(thread.id),
       thread.role && this.work(thread.role),
       role.id === COORDINATOR && this.news(seen),
     ].filter(Boolean).join("\n\n");
+  }
+
+  /** Antrean keputusan owner dari semua obrolan, supaya ChatGPT bisa ngejelasin tanpa minta screenshot. */
+  private asking(threadId: string): string {
+    const all = needs({ tasks: this.store.tasks(), actions: this.store.openActions(), activeTaskId: this.flow.state().activeTaskId });
+    if (!all.length) return 'Antrean "Butuh keputusan" owner: kosong.';
+    return `Antrean "Butuh keputusan" owner sekarang. Ini bukan tanda ada AI yang lagi jalan:\n${all.map((n) => `- ${n.title}: ${n.kind.toLowerCase()}${n.threadId === threadId ? "" : `, dari obrolan "${this.store.thread(n.threadId)?.title ?? "lain"}"`}`).join("\n")}`;
   }
 
   /** Kerjaan peran ini di task yang lagi jalan, supaya obrolannya nyambung walau sesinya beda. */
@@ -572,8 +649,8 @@ function imagesBefore(events: TimelineEvent[], at: number): string[] {
   return out;
 }
 
-function describeTask(t: Task) {
+function describeTask(t: Task, next?: Task) {
   const { pass, fail, untested } = tally(t);
   const more = t.error ?? t.decision?.text ?? t.reviews.at(-1)?.headline;
-  return `- ${t.title} (tasks/${t.id}, brief v${t.briefVersion}): ${STATE_LABEL[t.state]}. ${pass} lulus, ${fail} gagal, ${untested} belum diuji.${more ? ` ${more.slice(0, 300)}` : ""}`;
+  return `- ${t.title} (tasks/${t.id}, brief v${t.briefVersion}): ${STATE_LABEL[t.state]}. ${pass} lulus, ${fail} gagal, ${untested} belum diuji.${more ? ` ${more.slice(0, 300)}` : ""}${t.archivedAt ? " Diarsipin owner." : ""} Kalau owner minta lanjut: ${next ? `udah ada task lanjutannya, ${next.title} (tasks/${next.id}).` : nextStep(t).say}`;
 }

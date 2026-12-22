@@ -1,8 +1,9 @@
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { COORDINATOR, type Decision, type Thread as Topic, type TimelineEvent } from "../../shared.ts";
+import { DropZone } from "./Attach.tsx";
 import { Composer, quote } from "./Composer.tsx";
 import { Icon } from "./icons.tsx";
-import { Choice, RoomFeed, RoomHead } from "./Room.tsx";
+import { Choice, RoomFeed, RoomHead, Sent } from "./Room.tsx";
 import { Shown } from "./Lightbox.tsx";
 import { Rich } from "./Rich.tsx";
 import { Decide, Revise, TaskBlock, TaskLine } from "./Task.tsx";
@@ -17,25 +18,32 @@ function group(events: TimelineEvent[]) {
   const quiet = (e: TimelineEvent) => e.kind === "tool" || e.kind === "internal";
   for (const e of events) {
     const last = out.at(-1);
-    if (quiet(e) && last && quiet(last[0]!)) last.push(e);
+    // Gambar yang dikirim barengan tampil jadi satu kelompok.
+    if (last && ((quiet(e) && quiet(last[0]!)) || (e.kind === "image" && last[0]!.kind === "image" && last[0]!.lane === e.lane))) last.push(e);
     else out.push([e]);
   }
   return out;
 }
 
-export function Thread({ thread, online }: { thread: Topic; online: boolean }) {
+export function Thread({ thread, online, goal }: { thread: Topic; online: boolean; goal: { id: string; n: number } | null }) {
   const { s, open, permit: showPermit, panel } = useApp();
   const own = thread.role;
   const events = useEvents("threads", thread.id, online, own);
   const tasks = own ? [] : s.tasks.filter((t) => t.threadId === thread.id);
-  const focus = tasks.find((t) => !BUSY.includes(t.state));
+  const [picked, setPicked] = useState<string | null>(null);
+  // Satu obrolan bisa punya beberapa task. Yang dipilih owner menang, sisanya baru yang paling baru dan masih kebuka.
+  const usual = tasks.find((t) => !BUSY.includes(t.state) && !t.archivedAt);
+  const focus = tasks.find((t) => t.id === picked) ?? usual;
+  useEffect(() => {
+    if (goal && tasks.some((t) => t.id === goal.id)) setPicked(goal.id);
+  }, [goal?.n, tasks.some((t) => t.id === goal?.id)]);
   const [expanded, setExpanded] = useState<string | null>(null);
   const [asking, setAsking] = useState(false);
   const [revising, setRevising] = useState(false);
   const permits = s.actions.filter((a) => (own ? a.role === own : a.threadId === thread.id) && (a.status === "pending" || a.status === "checking"));
   const permit = permits[0];
   const unsure = s.actions.filter((a) => a.taskId === focus?.id && a.status === "unknown");
-  const decide = focus && (["brief_ready", "result_ready", "reconcile", "failed", "stopped"].includes(focus.state) || (focus.state === "held" && focus.stages.some((x) => x.status === "blocked")));
+  const decide = focus && (["brief_ready", "result_ready", "reconcile", "failed", "stopped", "cancelled"].includes(focus.state) || (focus.state === "held" && focus.stages.some((x) => x.status === "blocked")));
 
   // Keputusan baru selalu muncul lagi, walau sebelumnya owner lagi nanya-nanya.
   const stamp = `${focus?.id}:${focus?.state}:${focus?.briefVersion}`;
@@ -117,7 +125,7 @@ export function Thread({ thread, online }: { thread: Topic; online: boolean }) {
             if (e.kind === "task") {
               const t = tasks.find((x) => x.id === e.text);
               if (!t || t === focus) return null;
-              return expanded === t.id ? <TaskBlock key={e.id} task={t} /> : <TaskLine key={e.id} task={t} onOpen={() => setExpanded(t.id)} />;
+              return expanded === t.id ? <TaskBlock key={e.id} task={t} /> : <TaskLine key={e.id} task={t} onOpen={() => (t.state === "done" ? setExpanded(t.id) : setPicked(t.id))} />;
             }
             const prev = all[i - 1]?.at(-1);
             return <Entry key={e.id} last={e.id === last} events={g} same={prev?.lane === e.lane && ["message", "image"].includes(prev.kind)} thread={thread} onBranch={open} />;
@@ -130,10 +138,12 @@ export function Thread({ thread, online }: { thread: Topic; online: boolean }) {
             </div>
           )}
           <div ref={mark} />
+          {focus && focus !== usual && <button type="button" className="disclose" onClick={() => setPicked(null)}>{usual ? `Balik ke "${usual.title}"` : "Tutup task ini"}</button>}
           {focus && <TaskBlock key={focus.id} task={focus} />}
           {!own && tasks.length > 0 && <button type="button" className="disclose" onClick={() => panel({ kind: "coord", id: thread.id })}>Tampilkan riwayat koordinasi</button>}
         </article>
       </div>
+      {!thread.deletedAt && <DropZone k={thread.id} onDrop={() => decide && setAsking(true)} />}
       <footer>
         {(below || away) && <button type="button" className="newer" aria-label="Ke paling bawah" onClick={toEnd}>{below && "Hasil baru"}<Icon name="down" /></button>}
         {permit && !own && (
@@ -171,7 +181,7 @@ function Entry({ events, same, last, thread, onBranch }: { events: TimelineEvent
     return (
       <details className="behind">
         <summary>{[asked.length && `ChatGPT nanya ${asked.join(" dan ")}`, steps && `${steps} langkah baca`].filter(Boolean).join(", ") || "Di balik layar"}</summary>
-        {events.map((x) => (x.kind === "tool" ? <p key={x.id} className="step">{x.text}</p> : <div key={x.id}><Person id={x.lane} /><Rich text={x.text} id={x.id} /></div>))}
+        {events.map((x) => (x.kind === "tool" ? <p key={x.id} className="step">{x.text}</p> : <div key={x.id}><Person id={x.lane} /><Rich text={x.text} id={x.id} />{x.meta?.images && <Sent images={x.meta.images} />}</div>))}
       </details>
     );
   }
@@ -205,7 +215,7 @@ function Entry({ events, same, last, thread, onBranch }: { events: TimelineEvent
     <div className={`entry ${mine ? "mine" : ""} ${same ? "same" : ""}`}>
       {!mine && !same && <Person id={e.lane} />}
       <div className="body">
-        {e.kind === "image" ? <Shown shot={{ src: `/images/${text}`, name: text, alt: mine ? "Gambar dari owner" : `Gambar dari ${name(e.lane)}`, reveal: { path: "image", data: { image: text } } }} /> : <Rich text={text} id={e.id} />}
+        {e.kind === "image" ? <div className={events.length > 1 ? "multi" : ""}>{events.map((x, i) => <Shown key={x.id} shot={{ src: `/images/${x.text}`, name: events.length > 1 ? `Gambar ${i + 1}` : x.text, alt: `Gambar${events.length > 1 ? ` ${i + 1}` : ""} dari ${mine ? "owner" : name(e.lane)}`, reveal: { path: "image", data: { image: x.text } } }} />)}</div> : <Rich text={text} id={e.id} />}
       </div>
       {e.kind !== "image" && (
         <div className="acts">

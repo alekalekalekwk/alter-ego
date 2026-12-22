@@ -2,7 +2,10 @@ import { useState } from "react";
 import {
   type Action as Act_, bestReview, type Brief, COORDINATOR, type Criterion, type EvidenceKind, MAX_AUTO_REVISIONS, RUNG_LABEL, rungs, type Rung, RUNNING, type Stage, stateLabel, tally, type Task,
 } from "../../shared.ts";
+import { NoteBox } from "./Attach.tsx";
+import { clear, peek, ready, update, useDraft } from "./drafts.ts";
 import { Evidence } from "./Media.tsx";
+import { ContinueButton, Lineage } from "./Next.tsx";
 import { Diff } from "./Panel.tsx";
 import { Rich } from "./Rich.tsx";
 import { ActivityCard } from "./Team.tsx";
@@ -10,8 +13,8 @@ import { Action, Dialog, List, Mark, Person, useApp } from "./ui.tsx";
 import { post } from "./useStudio.ts";
 
 const PROOF: Record<EvidenceKind, string> = { file: "isi file", visual: "gambar", motion: "rekaman gerak", audio: "didengar", runtime: "sesi Play", human: "dinilai pemain" };
-/** Komentar dari video yang belum dikirim sebagai revisi. */
-const notes = new Map<string, string>();
+/** Draf revisi, termasuk komentar dari video dan gambarnya. */
+const revision = (id: string) => `revisi:${id}`;
 
 const at = (t: Task) => (t.state === "stopped" || t.state === "failed" || t.state === "reconcile" ? t.resumeState : t.state);
 export const current = (t: Task): Stage | undefined => t.stages.find((s) => s.status === "running" || s.status === "review") ?? t.stages.find((s) => s.status === "pending");
@@ -33,9 +36,12 @@ function outcome(t: Task): { text: string; tone: string } {
 export function TaskLine({ task, onOpen }: { task: Task; onOpen: () => void }) {
   const { s } = useApp();
   return (
-    <button type="button" className={`taskline ${task.state}`} onClick={onOpen}>
-      <strong>{task.title}</strong><span>{stateLabel(task, s)}{task.brief && <>, <Tally task={task} /></>}</span>
-    </button>
+    <div className="row tasklinerow">
+      <button type="button" className={`taskline ${task.state}`} onClick={onOpen}>
+        <strong>{task.title}</strong><span>{stateLabel(task, s)}{task.archivedAt && ", diarsipkan"}{task.brief && <>, <Tally task={task} /></>}</span>
+      </button>
+      {task.state === "cancelled" && <ContinueButton task={task} />}
+    </div>
   );
 }
 
@@ -43,7 +49,7 @@ export function TaskBlock({ task }: { task: Task }) {
   const { s, panel } = useApp();
   const stage = current(task);
   const showBrief = task.state === "brief_ready";
-  const showResult = !showBrief && task.reviews.some((r) => !r.stage.includes("/")) && (["result_ready", "held", "done"].includes(task.state));
+  const showResult = !showBrief && task.reviews.some((r) => !r.stage.includes("/")) && (["result_ready", "held", "done", "cancelled"].includes(task.state));
   const waiting = s.queue.includes(task.id) && s.activeTaskId !== task.id;
   return (
     <section className="task" aria-label={task.title}>
@@ -54,6 +60,7 @@ export function TaskBlock({ task }: { task: Task }) {
         <button type="button" className="link" onClick={() => panel({ kind: "task", id: task.id })}>Detail</button>
       </div>
       <h1>{task.title}</h1>
+      <Lineage task={task} />
       {RUNNING.includes(task.state) && (
         <div className="progress">
           <ActivityCard task={task} />
@@ -92,7 +99,7 @@ function BriefView({ task }: { task: Task }) {
         <h3>Yang dikerjakan</h3>
         <ol>{b.stages.map((x) => <li key={x.id}><strong>{name(x.role)}</strong> {x.title}</li>)}</ol>
         <h3>Kriteria selesai</h3>
-        <ul>{b.criteria.map((c) => <li key={c.id}>{c.text} <span>{PROOF[c.evidence]}{c.required ? "" : ", opsional"}</span></li>)}</ul>
+        <ul>{b.criteria.map((c) => <li key={c.id}>{c.text} <span>{task.checks[c.id]?.from ? "udah lulus di task lama, buktinya masih cocok" : <>{PROOF[c.evidence]}{c.required ? "" : ", opsional"}</>}</span></li>)}</ul>
         {b.limits.length > 0 && <><h3>Tetap sama</h3><List items={b.limits} /></>}
       </div>
       {off.length > 0 && <p className="problem">{[...new Set(off.map((x) => name(x.role)))].join(", ")} belum terhubung. Tahapnya bakal ditahan, dan app nyiapin paket serah terima.</p>}
@@ -132,7 +139,7 @@ function Result({ task }: { task: Task }) {
   return (
     <>
       <Evidence key={`${last.stage}-${attempt}`} task={task} stage={last.stage} attempt={attempt} onComment={(text) => {
-        notes.set(task.id, [notes.get(task.id), text].filter(Boolean).join("\n"));
+        update(revision(task.id), (d) => ({ ...d, text: [d.text, text].filter(Boolean).join("\n") }));
         dispatchEvent(new CustomEvent("duo-revise", { detail: task.id }));
       }} />
       {versions.length > 1 && (
@@ -202,18 +209,16 @@ function Held({ task }: { task: Task }) {
 export function Revise({ task, onClose }: { task: Task; onClose: () => void }) {
   const { s, act } = useApp();
   const result = task.state === "result_ready";
-  const [note, setNote] = useState(notes.get(task.id) ?? "");
+  const key = revision(task.id);
+  const draft = useDraft(key);
+  const note = draft.text;
   const [who, setWho] = useState("auto");
   const [busy, setBusy] = useState(false);
   const roles = [...new Set(task.stages.filter((x) => x.status !== "pending").map((x) => x.role))];
-  const keep = (text: string) => {
-    setNote(text);
-    notes.set(task.id, text);
-  };
   return (
-    <Dialog title="Minta revisi" onClose={onClose}>
+    <Dialog title="Minta revisi" drop onClose={onClose}>
       <h2>{result ? "Apa yang kurang?" : "Apa yang perlu diubah di brief?"}</h2>
-      <textarea rows={5} aria-label="Yang perlu diubah" value={note} onChange={(e) => keep(e.target.value)} placeholder={result ? "Contoh: kaki kanan masih geser setelah Hit" : "Contoh: warnanya lebih hangat"} />
+      <NoteBox k={key} label="Yang perlu diubah" placeholder={result ? "Contoh: kaki kanan masih geser setelah Hit" : "Contoh: warnanya lebih hangat"} />
       <div className="row end">
         {result && (
           <select aria-label="Yang benerin" value={who} onChange={(e) => setWho(e.target.value)}>
@@ -222,10 +227,10 @@ export function Revise({ task, onClose }: { task: Task; onClose: () => void }) {
             <option value={COORDINATOR}>Ubah brief-nya</option>
           </select>
         )}
-        <button type="button" className="primary" disabled={busy || !note.trim()} onClick={async () => {
+        <button type="button" className="primary" disabled={busy || !note.trim() || draft.pics.some((p) => p.state === "loading")} onClick={async () => {
           setBusy(true);
-          if (await act(() => post(`tasks/${task.id}/revise`, { note, who }))) {
-            notes.delete(task.id);
+          if (await act(() => post(`tasks/${task.id}/revise`, { note, who, images: ready(peek(key)) }))) {
+            clear(key);
             onClose();
           }
           setBusy(false);
@@ -233,6 +238,22 @@ export function Revise({ task, onClose }: { task: Task; onClose: () => void }) {
       </div>
     </Dialog>
   );
+}
+
+/** Arti nerima hasil ini sekarang: seluruhnya, dengan catatan, atau desainnya aja. */
+export function verdict(task: Task): { title: string; cta: string; effect: string; kind: "full" | "partial"; bare: boolean } {
+  const left = task.stages.filter((x) => x.status === "pending");
+  const n = tally(task);
+  // Kalau belum ada yang kebukti, nerima bukan saran utamanya.
+  const bare = !n.pass && !task.artifacts.some((a) => !a.stage.includes("/"));
+  const [title, cta, effect] = bare
+    ? ["Belum ada yang kebukti. Lanjut gimana?", left.length ? "Terima desain" : "Terima apa adanya", "Minta revisi buat nyoba lagi, atau tutup dengan catatan."]
+    : left.length
+    ? ["Terima desainnya saja?", "Terima desain", `${left.map((x) => x.title).join(", ")} ditahan. Nggak ada upload atau edit Studio.`]
+    : n.fail + n.untested
+      ? ["Terima dengan catatan?", "Terima dengan catatan", `${[n.fail && `${n.fail} gagal`, n.untested && `${n.untested} belum diuji`].filter(Boolean).join(" dan ")}. Tetap kecatat, dan nggak dianggap lulus.`]
+      : ["Terima hasil ini?", "Terima hasil", "Task ditutup. Save dan Publish nggak ikut."];
+  return { title: title!, cta: cta!, effect: effect!, kind: left.length ? "partial" : "full", bare };
 }
 
 /** Satu keputusan berikutnya, nempel di bawah layar. */
@@ -271,27 +292,26 @@ export function Decide({ task, unsure, onAsk }: { task: Task; unsure: Act_[]; on
     );
   }
   if (task.state === "result_ready") {
-    const left = task.stages.filter((x) => x.status === "pending");
-    const n = tally(task);
-    // Kalau belum ada yang kebukti, nerima bukan saran utamanya.
-    const bare = !n.pass && !task.artifacts.some((a) => !a.stage.includes("/"));
-    const [title, cta, effect] = bare
-      ? ["Belum ada yang kebukti. Lanjut gimana?", left.length ? "Terima desain" : "Terima apa adanya", "Minta revisi buat nyoba lagi, atau tutup dengan catatan."]
-      : left.length
-      ? ["Terima desainnya saja?", "Terima desain", `${left.map((x) => x.title).join(", ")} ditahan. Nggak ada upload atau edit Studio.`]
-      : n.fail + n.untested
-        ? ["Terima dengan catatan?", "Terima dengan catatan", `${[n.fail && `${n.fail} gagal`, n.untested && `${n.untested} belum diuji`].filter(Boolean).join(" dan ")}. Tetap kecatat, dan nggak dianggap lulus.`]
-        : ["Terima hasil ini?", "Terima hasil", "Task ditutup. Save dan Publish nggak ikut."];
+    const { title, cta, effect, kind, bare } = verdict(task);
     return (
       <section className="decide" aria-label="Keputusan hasil">
         <h2>{title}</h2>
         <div className="row">
           <p>{effect}</p>
-          {ask}{task.round >= MAX_AUTO_REVISIONS && left.length > 0 && <button type="button" onClick={() => panel({ kind: "task", id: task.id, recover: true })}>Usulan pemulihan</button>}{!bare && revise}
-          <Action className={bare ? "" : "primary"} run={() => post(`tasks/${task.id}/accept`, { kind: left.length ? "partial" : "full" })}>{cta}</Action>
+          {ask}{task.round >= MAX_AUTO_REVISIONS && kind === "partial" && <button type="button" onClick={() => panel({ kind: "task", id: task.id, recover: true })}>Usulan pemulihan</button>}{!bare && revise}
+          <Action className={bare ? "" : "primary"} run={() => post(`tasks/${task.id}/accept`, { kind })}>{cta}</Action>
           {bare && <button type="button" className="primary" onClick={() => setRevising(true)}>Minta revisi</button>}
         </div>
         {dialog}
+      </section>
+    );
+  }
+  if (task.state === "cancelled" || task.state === "done") {
+    const off = task.state === "cancelled";
+    return (
+      <section className="decide" aria-label="Task ditutup">
+        <h2>{off ? "Task ini udah dibatalkan" : "Task ini udah selesai"}</h2>
+        <div className="row"><p>{off ? "Bisa diterusin sebagai task baru yang bawa brief, hasil, dan bukti lamanya." : "Bisa dikembangin jadi task baru yang mulai dari hasil ini."}</p>{ask}<ContinueButton task={task} primary /></div>
       </section>
     );
   }

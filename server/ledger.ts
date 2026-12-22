@@ -71,11 +71,21 @@ export class Ledger {
     return [...unsure];
   }
 
+  /** Task-nya ditutup atau dibatalin. Izin yang masih kebuka ikut ditutup, tapi catatannya tetap ada. */
+  sweep(taskId: string, why: string) {
+    for (const a of this.store.actions(taskId)) {
+      if (!this.store.moveAction(a.id, ["pending", "checking"], { status: "cancelled", result: why, finishedAt: Date.now() })) continue;
+      this.waiting.get(a.id)?.settle({ ok: false });
+      if (this.folders.has(a.id)) this.finishFolder(a.id, { ok: false });
+    }
+  }
+
   async request(who: { task: Task; stage: string; role: string }, req: ActRequest, signal: AbortSignal): Promise<Answer> {
     const hash = createHash("sha256").update(JSON.stringify([req.kind, req.tool, sorted(req.input)])).digest("hex");
-    const before = this.store.actions(who.task.id).filter((a) => a.hash === hash && ["done", "unknown", "running"].includes(a.status));
+    // Task lanjutan ikut ngecek leluhurnya, supaya upload atau generate yang sama nggak kejadian dua kali.
+    const before = [who.task.id, ...ancestors(this.store, who.task)].flatMap((id) => this.store.actions(id)).filter((a) => a.hash === hash && ["done", "unknown", "running"].includes(a.status));
     if (before.length && ONCE_EVER.includes(req.kind)) {
-      return { ok: false, note: "Aksi yang persis sama udah pernah dijalanin di task ini. Pakai hasil yang ada, jangan diulang." };
+      return { ok: false, note: "Aksi yang persis sama udah pernah dijalanin di task ini atau task sebelumnya. Pakai hasil yang ada, jangan diulang." };
     }
     const checks = await inspect(req);
     if (signal.aborted) return { ok: false };
@@ -255,6 +265,12 @@ export class Ledger {
     this.hooks.log(a.taskId, "lu", "tool", `${label(a)}: ${happened ? "udah jalan" : "nggak jalan"}`);
     return a;
   }
+}
+
+function ancestors(store: Store, t: Task): string[] {
+  const out: string[] = [];
+  for (let id = t.parent?.taskId; id && !out.includes(id); id = store.task(id)?.parent?.taskId) out.push(id);
+  return out;
 }
 
 const covers = (has: FolderAsk["level"], need: FolderAsk["level"]) => has === need || has === "write";

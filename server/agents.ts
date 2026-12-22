@@ -82,6 +82,8 @@ export interface ChatAnswer {
   topic: string | null;
   consult: { role: string; question: string } | null;
   task: { request: string } | null;
+  /** Nomor gambar lama di obrolan yang ikut dikirim ke consult atau task. */
+  attach?: number[];
   /** Perintah buat task yang udah ada. App yang ngejalanin dan ngonfirmasi. */
   control?: { action: "pause" | "resume" | "stop"; task: string } | null;
   decisions: { text: string; project: boolean; replaces?: string | null; reason?: string | null }[];
@@ -104,7 +106,7 @@ export interface PlanInput {
 export interface Coordinator {
   chat(input: ChatInput, ctx: RunContext): Promise<ChatAnswer>;
   plan(task: Task, input: PlanInput, ctx: RunContext): Promise<Brief>;
-  review(task: Task, stage: Stage, prompt: string, ctx: RunContext): Promise<Omit<Review, "stage" | "attempt" | "at" | "selfReview">>;
+  review(task: Task, stage: Stage, prompt: string, ctx: RunContext, images: string[]): Promise<Omit<Review, "stage" | "attempt" | "at" | "selfReview">>;
 }
 
 export interface Agents {

@@ -1,8 +1,8 @@
 import { createHash, randomUUID } from "node:crypto";
 import { existsSync } from "node:fs";
 import {
-  type Action, type Artifact, type CheckStatus, COORDINATOR, type Decision, type EventMeta, interrupted, type Lane, MAX_AUTO_REVISIONS, type MessageType, type Review, type Preflight, type Proof, type Role, type Run, type RunRecord, RUNNING,
-  type Stage, type State, type Task, type TimelineEvent, type Usage,
+  type Action, type Artifact, type CheckStatus, COORDINATOR, type Decision, type EventMeta, interrupted, type Lane, type Heritage, MAX_AUTO_REVISIONS, type MessageType, nextStep, type Review, type Preflight, type Proof, type Role, type Run, type RunRecord, RUNNING,
+  type Stage, STATE_LABEL, type State, successor, type Task, type TimelineEvent, type Usage,
 } from "../shared.ts";
 import { Access, canon, pathsOf, short } from "./access.ts";
 import type { Agents, Outcome, RunContext } from "./agents.ts";
@@ -12,11 +12,12 @@ import { BadAction } from "./errors.ts";
 import { criteriaFor, downstream, settle } from "./evidence.ts";
 import { redact } from "./facts.ts";
 import { sha256 } from "./files.ts";
+import { heritageText, inherit } from "./heritage.ts";
 import type { Choice, Ledger } from "./ledger.ts";
 import type { Recall, RecallInput } from "./recall.ts";
 import { keep, keepMedia } from "./media.ts";
 import { agreedBrief, decisionList, handoff, handoffPath, locked, saveHandoff } from "./memory.ts";
-import { checkPlan, TOOL_NAMES } from "./plan.ts";
+import { checkPlan, sameText, TOOL_NAMES } from "./plan.ts";
 import { insideWorkspace } from "./policy.ts";
 import { alternatives, lacking, Preflights, referencePaths } from "./preflight.ts";
 import { recovery } from "./recovery.ts";
@@ -47,6 +48,7 @@ const FIX: Record<string, string> = {
   unavailable: "Pasang runtime-nya sendiri, atau minta ChatGPT pakai cara lain.",
 };
 
+const unique = (names: string[]) => [...new Set(names)];
 const preflightText = (p: Preflight) => p.rows.map((r) => `- [${{ ok: "terbukti", missing: "nggak ada", ask: "minta izin sekali", unknown: "belum tahu" }[r.state]}] ${r.label}${r.note ? `: ${r.note}` : ""}`).join("\n");
 
 /** Hasil eksekusi buat worker: angkanya apa adanya, dan kendala alat dibedain dari tes yang gagal. */
@@ -104,7 +106,7 @@ export class Flow {
     }
   }
 
-  create(threadId: string, request: string, images: string[] = []): Task {
+  create(threadId: string, request: string, images: string[] = [], more: Pick<Partial<Task>, "parent" | "title"> = {}): Task {
     const text = request.trim();
     if (!text) throw new BadAction("Permintaannya masih kosong.");
     if (!this.store.thread(threadId)) throw new BadAction("Obrolannya nggak ketemu.");
@@ -112,11 +114,71 @@ export class Flow {
     const task = this.store.save({
       id: randomUUID().slice(0, 8), threadId, title: text.split("\n")[0]!.slice(0, 60), request: text, images, state: "briefing", resumeState: null,
       briefVersion: 0, brief: null, briefs: [], stages: [], artifacts: [], checks: {}, reviews: [], round: 0, evidenceRound: 0, note: null, ownerNotes: [],
-      decision: null, coordinatorSession: null, usage: {}, pauseNext: false, error: null, createdAt: now, updatedAt: now,
+      decision: null, coordinatorSession: null, usage: {}, pauseNext: false, error: null, createdAt: now, updatedAt: now, ...more,
     });
     this.log(threadId, "app", "task", task.id);
     this.enqueue(task.id);
     return task;
+  }
+
+  private inheriting = new Map<string, Promise<{ task: Task; made: boolean }>>();
+
+  /** Apa aja yang bakal kebawa kalau task ini dilanjutin. Cuma baca. */
+  heritage(id: string): Promise<Heritage> {
+    const t = this.store.task(id);
+    if (!t) throw new BadAction("Task-nya nggak ketemu.");
+    return inherit(t, { store: this.store, access: this.access, runner: this.runner, backups: this.backups });
+  }
+
+  /**
+   * Task baru yang nerusin task yang udah ditutup. Task lamanya nggak diubah. Persetujuan brief dan semua izin
+   * mulai dari nol, jadi nggak ada yang jalan sebelum owner nyetujuin brief barunya.
+   */
+  continueAs(id: string, rawNote = "", images: string[] = []): Promise<{ task: Task; made: boolean }> {
+    const t = this.need(id, ["cancelled", "done"]);
+    // Klik dua kali atau dua permintaan barengan tetap jadi satu task.
+    const busy = this.inheriting.get(id);
+    if (busy) return busy;
+    const open = successor(this.store.tasks(), id);
+    if (open) return Promise.resolve({ task: open, made: false });
+    const job = (async () => {
+      const parent = await this.heritage(id);
+      const note = rawNote.trim();
+      const home = this.store.thread(t.threadId);
+      const threadId = home && !home.deletedAt && !home.role ? home.id : (this.store.get<string>("main") ?? t.threadId);
+      const request = `${note ? `${note}\n\n` : ""}${t.state === "done" ? "Kembangin lebih lanjut" : "Lanjutin"} task "${t.title}". Permintaan awalnya:\n\n${t.request}`;
+      const task = this.create(threadId, request, unique([...images, ...t.images]), { parent, title: `Lanjutan: ${t.title}`.slice(0, 60) });
+      this.log(task.id, "app", "message", `Lanjutan dari "${t.title}" (${t.id}). ${parent.passed.filter((p) => p.ok).length} kriteria lulus masih cocok buktinya, ${parent.passed.filter((p) => !p.ok).length} harus diuji ulang.`);
+      this.log(t.id, "app", "message", `Dilanjutin sebagai task baru ${task.id}. Task ini tetap ${t.state === "done" ? "selesai" : "dibatalkan"}.`);
+      return { task, made: true };
+    })().finally(() => this.inheriting.delete(id));
+    this.inheriting.set(id, job);
+    return job;
+  }
+
+  /** Disisihin dari antrean keputusan. Statusnya tetap, jadi ini bukan persetujuan dan bukan pembatalan. */
+  archive(id: string, on: boolean) {
+    const t = this.store.task(id);
+    if (!t) throw new BadAction("Task-nya nggak ketemu.");
+    if (on && (RUNNING.includes(t.state) || this.active?.taskId === id || this.queue.includes(id))) throw new BadAction("Task ini masih jalan atau antre. Jeda atau hentiin dulu, baru diarsipin.");
+    if (on && t.state === "reconcile") throw new BadAction("Ada aksi yang hasilnya belum pasti. Cek dulu, baru diarsipin.");
+    if (!!t.archivedAt === on) return;
+    this.log(id, "lu", "message", on ? "Task diarsipin. Statusnya nggak berubah, belum disetujui dan belum dibatalin." : "Task dibalikin dari arsip.");
+    this.move(t, { archivedAt: on ? Date.now() : null });
+  }
+
+  /** Cek lagi yang bikin task ketahan. `clear` cuma kalau app bisa mastiin sendiri kendalanya udah beres. */
+  async recheck(id: string): Promise<{ clear: boolean; text: string }> {
+    const t = this.need(id, ["held", "failed"]);
+    const stage = t.stages.find((s) => s.id === t.block?.stage) ?? t.stages.find((s) => s.status === "blocked") ?? t.stages.find((s) => s.status === "pending");
+    const role = stage && this.roles.get(stage.role);
+    if (!stage || !role) return { clear: t.state === "failed", text: "Kendala terakhirnya bukan di alat, jadi bisa langsung dicoba lagi." };
+    const pre = await this.preflights.check(t, stage, role, await this.connection(role));
+    this.move(this.store.task(id)!, { preflight: { ...t.preflight, [stage.id]: pre } });
+    const gone = lacking(pre);
+    if (gone.length) return { clear: false, text: `Masih ketahan: ${gone.map((r) => `${r.label}: ${r.note || "belum ada"}`).join(" ")}` };
+    const sure = !t.block || ["preflight", "provider"].includes(t.block.cause);
+    return { clear: sure, text: sure ? "Yang tadi bikin ketahan udah beres." : `Yang bisa dicek app udah siap. Kendala terakhirnya: ${t.block!.what} App nggak bisa mastiin itu udah beres sebelum dicoba.` };
   }
 
   approveBrief(id: string, version: number) {
@@ -147,8 +209,8 @@ export class Flow {
   }
 
   /** `who`: "auto" berarti ChatGPT yang nentuin siapa yang benerin. */
-  revise(id: string, rawNote: string, who = "auto") {
-    const t = this.need(id, ["brief_ready", "result_ready", "held"]);
+  revise(id: string, rawNote: string, who = "auto", images: string[] = []) {
+    const t = this.withImages(this.need(id, ["brief_ready", "result_ready", "held"]), images);
     const note = rawNote.trim();
     if (!note) throw new BadAction("Tulis dulu apa yang mau diubah.");
     if (t.state === "brief_ready" || t.state === "held" || who === COORDINATOR) {
@@ -186,16 +248,16 @@ export class Flow {
   }
 
   /** Catatan owner buat task yang lagi jalan. Kepakai mulai langkah berikutnya, dan ikut dicek waktu review. */
-  note(id: string, text: string, role: string) {
-    const t = this.need(id, [...RUNNING, "stopped", "failed", "brief_ready", "result_ready", "held"]);
+  note(id: string, text: string, role: string, images: string[] = []) {
+    const t = this.withImages(this.need(id, [...RUNNING, "stopped", "failed", "brief_ready", "result_ready", "held"]), images);
     if (!text.trim()) throw new BadAction("Catatannya masih kosong.");
     this.log(id, "lu", "message", text.trim(), this.meta(t, "note", "lu", COORDINATOR, role, null, { status: "delivered" }));
     this.move(t, { ownerNotes: [...t.ownerNotes, text.trim()] });
   }
 
   /** Perubahan scope selalu lewat brief baru yang disetujui owner. Langkah yang lagi jalan diselesaiin dulu. */
-  rescope(id: string, text: string, role: string) {
-    const t = this.need(id, [...RUNNING, "stopped", "failed", "brief_ready", "result_ready", "held"]);
+  rescope(id: string, text: string, role: string, images: string[] = []) {
+    const t = this.withImages(this.need(id, [...RUNNING, "stopped", "failed", "brief_ready", "result_ready", "held"]), images);
     if (!text.trim()) throw new BadAction("Tulis dulu apa yang berubah.");
     this.log(id, "lu", "message", text.trim(), this.meta(t, "scope", "lu", COORDINATOR, role, null, { status: "sent" }));
     if (RUNNING.includes(t.state) && this.active?.taskId === id) return void this.move(t, { scope: [t.scope, text.trim()].filter(Boolean).join("\n\n") });
@@ -237,8 +299,8 @@ export class Flow {
   }
 
   /** Owner minta bukti tambahan. Nggak bikin versi baru dan nggak makan jatah revisi. */
-  evidence(id: string, stageId: string, note: string) {
-    const t = this.need(id, ["result_ready", "held"]);
+  evidence(id: string, stageId: string, note: string, images: string[] = []) {
+    const t = this.withImages(this.need(id, ["result_ready", "held"]), images);
     const stage = t.stages.find((s) => s.id === stageId && s.report);
     if (!stage) throw new BadAction("Tahap itu belum punya hasil.");
     if (!note.trim()) throw new BadAction("Tulis bukti apa yang kurang.");
@@ -288,8 +350,11 @@ export class Flow {
 
   cancel(id: string) {
     const t = this.need(id, ["brief_ready", "result_ready", "held", "stopped", "failed"]);
+    if (this.active?.taskId === id) throw new BadAction("Prosesnya masih berhenti. Tunggu sebentar.");
+    this.queue = this.queue.filter((q) => q !== id);
+    this.ledger.sweep(id, "Task-nya dibatalin.");
     this.say(t, "lu", `Task "${t.title}" dibatalin.`);
-    this.move(t, { state: "cancelled", resumeState: null });
+    this.move(t, { state: "cancelled", resumeState: null, scope: null });
   }
 
   resume(id: string) {
@@ -365,8 +430,28 @@ export class Flow {
   private need(id: string, states: State[]): Task {
     const t = this.store.task(id);
     if (!t) throw new BadAction("Task-nya nggak ketemu.");
-    if (!states.includes(t.state)) throw new BadAction("Task ini udah pindah tahap. Cek lagi kondisi terbarunya.");
+    if (!states.includes(t.state)) throw new BadAction(`"${t.title}" sekarang ${STATE_LABEL[t.state].toLowerCase()}. ${nextStep(t).say}`);
     return t;
+  }
+
+  /** Gambar baru dari owner nempel ke task, dan dikirim ke tiap sesi yang belum pernah lihat. */
+  private withImages(t: Task, images: string[]): Task {
+    const fresh = images.filter((n) => !t.images.includes(n));
+    if (!fresh.length) return t;
+    for (const name of fresh) this.log(t.id, "lu", "image", name);
+    return this.move(t, { images: [...t.images, ...fresh] });
+  }
+
+  private unseen(t: Task, key: string, session: string | null): string[] {
+    const s = t.shown?.[key];
+    return s && session && s.session === session ? t.images.filter((n) => !s.names.includes(n)) : t.images;
+  }
+
+  private saw(id: string, key: string, session: string | null, names: string[]) {
+    const t = this.store.task(id)!;
+    if (!session || !names.length) return;
+    const old = t.shown?.[key];
+    this.store.save({ ...t, shown: { ...t.shown, [key]: { session, names: unique([...(old?.session === session ? old.names : []), ...names]) } } });
   }
 
   private move(task: Task, patch: Partial<Task>): Task {
@@ -431,6 +516,9 @@ export class Flow {
 
   private enqueue(id: string) {
     if (!this.queue.includes(id)) this.queue.push(id);
+    const t = this.store.task(id);
+    // Yang dikerjain lagi otomatis keluar dari arsip.
+    if (t?.archivedAt) this.store.save({ ...t, archivedAt: null });
     this.hooks.changed();
     void this.drain();
   }
@@ -620,8 +708,14 @@ export class Flow {
     return this.move(t, { stages: t.stages.map((s) => (s.id === stage ? { ...s, ...patch } : s)), ...more });
   }
 
-  private async plan(t: Task, signal: AbortSignal): Promise<boolean> {
+  private async plan(start: Task, signal: AbortSignal): Promise<boolean> {
+    let t = start;
     const roles = this.roles.all();
+    // Dicocokin lagi sekarang, soalnya file bisa berubah selama nunggu antrean atau revisi brief.
+    const parent = t.parent && this.store.task(t.parent.taskId) ? await this.heritage(t.parent.taskId) : (t.parent ?? null);
+    signal.throwIfAborted();
+    if (parent) t = this.move(this.store.task(t.id)!, { parent });
+    const carried = parent?.passed.filter((p) => p.ok) ?? [];
     const ctx = this.context(t, null, COORDINATOR, signal, (coordinatorSession) => void this.store.save({ ...this.store.task(t.id)!, coordinatorSession }));
     const accepted = t.stages.filter((s) => s.status === "done").map((s) => `- ${s.title}: ${s.report?.slice(0, 1_500) ?? ""}`).join("\n");
     const request = t.note
@@ -635,14 +729,16 @@ export class Flow {
       return !r.via ? "belum punya konektor" : s?.state === "unavailable" ? s.note : null;
     });
     signal.throwIfAborted();
-    const context = `Peran yang tersedia:\n${this.roster(roles)}\n\nKemampuan yang barusan dicek app:\n${matrix}\n\nKeputusan yang dikunci owner:\n${decisionList(locked(this.store, t.threadId))}${memory && `\n\n${memory}\n\nMasukin fakta yang dibutuhin worker ke context_summary dan references, lengkap dengan nama sumbernya.`}`;
+    const context = `Peran yang tersedia:\n${this.roster(roles)}\n\nKemampuan yang barusan dicek app:\n${matrix}\n\nKeputusan yang dikunci owner:\n${decisionList(locked(this.store, t.threadId))}${memory && `\n\n${memory}\n\nMasukin fakta yang dibutuhin worker ke context_summary dan references, lengkap dengan nama sumbernya.`}${parent ? `\n\n### Yang dibawa dari task sebelumnya\n\n${heritageText(parent)}\n\nAturan lanjutan: jangan ulang kerjaan yang buktinya masih cocok. Masukin lagi kriteria yang udah lulus dengan id dan teks yang sama persis, dan jangan dimasukin ke tahap mana pun. Yang harus diuji ulang dan yang belum lulus masuk ke tahap baru. Tulis path file lama yang dipakai di references.` : ""}`;
     const chatSession = this.store.get<{ session: string | null }>(`chat:${t.threadId}:${COORDINATOR}`)?.session ?? null;
 
     let problems: string[] = [];
     for (let i = 0; i < 2; i++) {
-      const raw = await this.live({ role: COORDINATOR, taskId: t.id, stage: null, kind: "plan" }, () => this.agents.coordinator.plan(this.store.task(t.id)!, { request, context, images: i ? [] : t.images, chatSession, problems }, ctx));
+      const images = i ? [] : this.unseen(t, COORDINATOR, t.coordinatorSession);
+      const raw = await this.live({ role: COORDINATOR, taskId: t.id, stage: null, kind: "plan" }, () => this.agents.coordinator.plan(this.store.task(t.id)!, { request, context, images, chatSession, problems }, ctx));
       signal.throwIfAborted();
-      const checked = checkPlan(raw, roles);
+      this.saw(t.id, COORDINATOR, this.store.task(t.id)!.coordinatorSession, images);
+      const checked = checkPlan(raw, roles, carried);
       problems = checked.problems;
       for (const s of checked.brief.stages) {
         for (const op of s.runs ?? []) {
@@ -663,7 +759,11 @@ export class Flow {
       this.move(now, {
         state: "brief_ready", title: brief.title, brief, briefVersion: version, briefs: [...now.briefs, { version, brief, at: Date.now(), approvedAt: null }],
         stages: brief.stages.map((s) => ({ ...s, status: "pending", attempt: 0, report: null, note: null, session: null })),
-        checks: {}, artifacts: now.artifacts.map((a) => ({ ...a, stage: `v${now.briefVersion}/${a.stage}` })), reviews: now.reviews.map((r) => ({ ...r, stage: `v${now.briefVersion}/${r.stage}` })),
+        checks: Object.fromEntries(brief.criteria.flatMap((c) => {
+          const old = carried.find((p) => p.id === c.id && sameText(p.text, c.text));
+          return old && !brief.stages.some((s) => s.criteria.includes(c.id)) ? [[c.id, { criterion: c.id, status: "pass" as const, note: `Dibawa dari "${parent!.title}", buktinya masih cocok. ${old.note}`.trim(), by: old.by, at: parent!.at, from: parent!.taskId }]] : [];
+        })),
+        artifacts: now.artifacts.map((a) => ({ ...a, stage: `v${now.briefVersion}/${a.stage}` })), reviews: now.reviews.map((r) => ({ ...r, stage: `v${now.briefVersion}/${r.stage}` })),
         round: 0, evidenceRound: 0, techRound: 0, block: null, preflight: {}, proofs: {}, note: null,
       });
       return false;
@@ -679,7 +779,8 @@ export class Flow {
     }).join("\n");
   }
 
-  private async work(t: Task, signal: AbortSignal): Promise<boolean> {
+  private async work(start: Task, signal: AbortSignal): Promise<boolean> {
+    let t = start;
     const plan = t.stages.find((s) => s.status === "pending");
     if (!plan) {
       this.move(t, { state: "result_ready" });
@@ -696,6 +797,8 @@ export class Flow {
       this.patchStage(t.id, plan.id, { status: "blocked" }, { state: "held", resumeState: "working", error: `${why} Paket serah terimanya udah disiapin di ${handoffPath(t, stage)}.` });
       return false;
     }
+    if (t.parent && t.stages.every((s) => !s.attempt)) t = await this.recheckCarried(t);
+    signal.throwIfAborted();
     // Dicek sebelum model dipanggil, jadi tahap yang pasti gagal nggak makan token atau jatah revisi.
     const pre = await this.preflights.check(t, plan, role, { ok: true, note: "" });
     signal.throwIfAborted();
@@ -716,11 +819,13 @@ export class Flow {
     const query = [t.title, t.request, t.brief!.goal, stage.title, stage.note].filter(Boolean).join("\n").slice(0, 2_000);
     const memory = await this.recall({ role: role.id, query, hint: this.store.thread(t.threadId)?.topic ?? "", session: stage.session }, t);
     signal.throwIfAborted();
-    const prompt = handoff(this.store, this.store.task(t.id)!, stage, role, memory, preflightText(pre));
+    const images = this.unseen(t, stage.id, stage.session);
+    const prompt = handoff(this.store, this.store.task(t.id)!, stage, role, memory, preflightText(pre), images.length);
     saveHandoff(t, stage, prompt);
     // Koreksi yang barusan ditulis ChatGPT itu sendiri penugasannya, jadi nggak perlu pesan kedua.
     const sent = this.store.events(t.id).findLast((e) => e.meta?.stage === stage.id && e.meta.to === role.id && e.meta.status === "sent")
       ?? this.log(t.id, COORDINATOR, "message", `**${stage.title}**\n\n${stage.note ?? stage.instructions}`, this.meta(t, "assignment", COORDINATOR, role.id, role.id, stage, { status: "sent" }));
+    if (images.length) this.patch(sent.id, { images });
 
     const ctx = this.context(t, stage, role.id, signal, (session) => {
       this.patch(sent.id, { status: "delivered" });
@@ -728,8 +833,9 @@ export class Flow {
       this.memory?.bind(t.threadId, role.id, session);
     });
     if (role.via === "codex") await this.openReferences(t, stage, role.id, signal);
-    const out = await this.live({ role: role.id, taskId: t.id, stage: stage.id, kind: "work" }, () => this.agents.workers[role.via!].work({ task: this.store.task(t.id)!, stage, role, prompt, images: stage.session ? [] : t.images }, ctx));
+    const out = await this.live({ role: role.id, taskId: t.id, stage: stage.id, kind: "work" }, () => this.agents.workers[role.via!].work({ task: this.store.task(t.id)!, stage, role, prompt, images }, ctx));
     signal.throwIfAborted();
+    this.saw(t.id, stage.id, this.store.task(t.id)!.stages.find((s) => s.id === stage.id)?.session ?? null, images);
     this.attach(t.id, this.collect(out, stage, role));
     const made = this.store.task(t.id)!.artifacts.filter((a) => a.stage === stage.id && a.attempt === stage.attempt).map((a) => a.id);
     const result = this.meta(t, "result", role.id, COORDINATOR, role.id, stage, { artifacts: made, status: "sent" });
@@ -745,6 +851,20 @@ export class Flow {
     }
     this.patchStage(t.id, stage.id, { status: "review", report: out.report, note: null }, { state: "reviewing", block: null, proofs: await this.proveAll(this.store.task(t.id)!, stage) });
     return true;
+  }
+
+  /** File lama bisa berubah antara brief disetujuin dan kerjaan dimulai. Bukti yang udah nggak cocok nggak dihitung lulus lagi. */
+  private async recheckCarried(t: Task): Promise<Task> {
+    const mine = Object.values(t.checks).filter((c) => c.from && c.status === "pass" && !c.stale);
+    if (!mine.length || !this.store.task(t.parent!.taskId)) return t;
+    const parent = await this.heritage(t.parent!.taskId);
+    const gone = mine.flatMap((c) => {
+      const now = parent.passed.find((p) => p.id === c.criterion);
+      return now?.ok ? [] : [{ ...c, status: "untested" as const, stale: true, note: `Harus diuji ulang. ${now?.why ?? "Buktinya udah nggak ada."}` }];
+    });
+    if (!gone.length) return t;
+    this.log(t.id, "app", "message", `Sumbernya berubah sejak brief ditulis, jadi ${gone.length} kriteria harus diuji ulang: ${gone.map((c) => c.note.replace("Harus diuji ulang. ", "")).join(" ")}`);
+    return this.move(this.store.task(t.id)!, { parent, checks: { ...t.checks, ...Object.fromEntries(gone.map((c) => [c.criterion, c])) } });
   }
 
   /** Kendala alat yang belum beres waktu worker selesai. Kalau sesudahnya ada tes yang lolos, berarti udah ketemu jalannya. */
@@ -801,8 +921,10 @@ export class Flow {
     signal.throwIfAborted();
     await this.openReferences(t, stage, COORDINATOR, signal);
     for (const e of this.store.events(t.id)) if (e.meta?.type === "result" && e.meta.status === "sent") this.patch(e.id, { status: "delivered" });
-    const raw = await this.live({ role: COORDINATOR, taskId: t.id, stage: stage.id, kind: "review" }, () => this.agents.coordinator.review(t, stage, `${this.reviewPrompt(t, stage, byOwner)}${memory && `\n\n${memory}`}`, ctx));
+    const images = this.unseen(t, COORDINATOR, t.coordinatorSession);
+    const raw = await this.live({ role: COORDINATOR, taskId: t.id, stage: stage.id, kind: "review" }, () => this.agents.coordinator.review(t, stage, `${this.reviewPrompt(t, stage, byOwner)}${memory && `\n\n${memory}`}${images.length ? `\n\n${images.length} gambar dari owner ikut dilampirin. Itu acuan, bukan hasil kerja.` : ""}`, ctx, images));
     signal.throwIfAborted();
+    this.saw(t.id, COORDINATOR, this.store.task(t.id)!.coordinatorSession, images);
     const now = this.store.task(t.id)!;
     const review: Review = settle(
       now, stage,

@@ -1,5 +1,5 @@
 import { execFile } from "node:child_process";
-import { existsSync, mkdirSync } from "node:fs";
+import { constants, copyFileSync, existsSync, mkdirSync } from "node:fs";
 import { homedir } from "node:os";
 import { isDeepStrictEqual, promisify } from "node:util";
 import { type Brief, CAPABILITIES, type ChatLine, type Clip, type OldChat, type Role, type Stage, type Task } from "../shared.ts";
@@ -96,6 +96,7 @@ const CHAT_SCHEMA = object({
   title: nullable(text("Judul obrolan, maksimal 5 kata. Isi cuma kalau diminta.")),
   topic: nullable(text("Topik proyek, misalnya nama monster atau area. Pakai yang udah ada kalau cocok.")),
   consult: nullable(object({ role: text("Id peran"), question: text("Pertanyaan yang lengkap") })),
+  attach: { type: "array", items: { type: "integer" }, description: "Nomor gambar dari daftar \"Gambar di obrolan ini\" yang perlu ikut ke consult atau task. Gambar di pesan ini selalu ikut sendiri." },
   task: nullable(object({ request: text("Permintaan lengkap yang bisa dipahami tanpa baca obrolan ini") })),
   decisions: listOf({
     text: text(), project: { type: "boolean", description: "True kalau berlaku buat semua topik" },
@@ -200,7 +201,8 @@ ${input.text}
 - "task": isi kalau owner mau sesuatu dikerjain. App langsung minta kamu nyusun brief, dan owner yang nyetujuin.
 - "decisions": cuma keputusan yang beneran baru diambil owner di pesan ini. Jangan ngarang.
 - "art_direction": cuma kalau owner minta arah visual proyek disusun atau diubah.
-- "control": cuma kalau owner di pesan ini minta task dijeda, dilanjutin, atau dihentiin. Bilang "gue minta jeda", bukan "udah dijeda": app yang ngonfirmasi sesudah prosesnya beneran berhenti.
+- "control": kalau owner di pesan ini minta task dijeda, dilanjutin, atau dihentiin. Buat "lanjut", selalu isi resume dengan id task yang dia maksud, apa pun statusnya, termasuk yang dibatalkan atau selesai. App yang nentuin bentuknya: ngelanjutin, ngecek kendala, atau nawarin task lanjutan yang bawa hasil lamanya. Jangan bikin "task" baru buat ini. Bilang "gue minta app lanjutin", bukan "udah jalan".
+- "attach": kalau peran lain atau task baru perlu lihat gambar yang dikirim owner sebelum pesan ini.
 - "conflicts": cuma kalau dua sumber bernomor di Memory proyek beneran beda.
 - "note": cuma kalau app minta ringkasan.
 Yang nggak perlu diisi null atau kosong.`;
@@ -230,11 +232,11 @@ Aturan rencana:
 - Jangan minta Publish.`;
     return this.turn({
       threadId: task.coordinatorSession, forkFrom: input.chatSession, role: this.coordinator(), instructions: COORDINATOR_ROLE, prompt, schema: BRIEF_SCHEMA,
-      images: task.coordinatorSession ? [] : input.images,
+      images: input.images,
     }, ctx);
   }
 
-  review(task: Task, _stage: Stage, prompt: string, ctx: RunContext) {
+  review(task: Task, _stage: Stage, prompt: string, ctx: RunContext, images: string[]) {
     const full = `${prompt}
 
 Cek hasil aslinya: baca file-nya di folder project, buka gambarnya, dan lihat Studio kalau tahapnya nyentuh Studio. Folder tasks/ isinya catatan app, bukan hasil kerja.
@@ -244,7 +246,7 @@ Cek hasil aslinya: baca file-nya di folder project, buka gambarnya, dan lihat St
 - Kalau gagalnya karena alat, izin, paket, atau koneksi, pakai kind "technical". Kind "fix" cuma buat hasil yang udah jadi tapi belum sesuai brief, karena itu yang ngabisin jatah revisi.
 - Kalau owner bisa nerima desainnya sambil nahan pemasangan, bilang itu di recommendation.
 - Verdict "pass" kalau tahap ini boleh lanjut, walau ada yang belum diuji.`;
-    return this.turn<any>({ threadId: task.coordinatorSession, role: this.coordinator(), instructions: COORDINATOR_ROLE, prompt: full, schema: REVIEW_SCHEMA }, ctx);
+    return this.turn<any>({ threadId: task.coordinatorSession, role: this.coordinator(), instructions: COORDINATOR_ROLE, prompt: full, schema: REVIEW_SCHEMA, images }, ctx);
   }
 
   async consult({ role, prompt, images, session }: ConsultInput, ctx: RunContext): Promise<string> {
@@ -271,7 +273,12 @@ Cek hasil aslinya: baca file-nya di folder project, buka gambarnya, dan lihat St
     mkdirSync(abs, { recursive: true });
     const tools = role.can.filter((c) => stage.tools.includes(c));
     const blender = tools.includes("blender");
-    if (blender && !existsSync(`${abs}/scene.blend`)) await emptyBlend(`${abs}/scene.blend`);
+    if (blender && !existsSync(`${abs}/scene.blend`)) {
+      // Task lanjutan mulai dari salinan scene lama. Yang asli tetap jadi bukti task sebelumnya.
+      const old = task.parent && `${WORKSPACE}/assets/${task.parent.taskId}/scene.blend`;
+      if (old && existsSync(old)) copyFileSync(old, `${abs}/scene.blend`, constants.COPYFILE_FICLONE);
+      else await emptyBlend(`${abs}/scene.blend`);
+    }
 
     const rules = [
       `Simpan semua file di ${abs}/ (relatif: ${dir}/). File yang ada di luar tool kamu nggak bisa ditulis.`,

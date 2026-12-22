@@ -247,6 +247,8 @@ export interface Check {
   at: number;
   /** Hasilnya udah berubah sejak dicek. */
   stale?: boolean;
+  /** Dibawa dari task ini, dan buktinya udah dicek ulang. */
+  from?: string;
 }
 
 export interface Correction {
@@ -294,6 +296,40 @@ export interface Artifact {
   clip?: Clip;
 }
 
+/** File atau acuan dari task lama, dicocokin sama kondisi sekarang. */
+export interface HeritageFile {
+  path: string;
+  name: string;
+  kind: Artifact["kind"] | "reference";
+  hash: string | null;
+  /** "unchecked": ada, tapi app nggak punya pembanding atau belum boleh buka. */
+  state: "same" | "changed" | "missing" | "unchecked";
+  note: string;
+  stage: string | null;
+  media: string;
+}
+
+/** Yang dibawa dari task lama. Isinya catatan, bukan izin, dan task lamanya nggak berubah. */
+export interface Heritage {
+  taskId: string;
+  title: string;
+  state: State;
+  request: string;
+  goal: string;
+  briefVersion: number;
+  at: number;
+  review: { headline: string; summary: string; at: number } | null;
+  files: HeritageFile[];
+  /** Kriteria yang dulu lulus. `ok` cuma kalau buktinya masih cocok. */
+  passed: { id: string; text: string; evidence: EvidenceKind; note: string; by: Lane; ok: boolean; why: string }[];
+  open: { id: string; text: string; status: "fail" | "untested"; note: string }[];
+  done: { title: string; role: string; report: string }[];
+  left: { title: string; role: string }[];
+  problems: string[];
+  /** Aksi nyata yang udah kejadian, supaya nggak diulang. */
+  ran: string[];
+}
+
 export interface Usage {
   input: number;
   output: number;
@@ -307,6 +343,12 @@ export interface Task {
   title: string;
   request: string;
   images: string[];
+  /** Gambar yang udah pernah dikirim ke tiap sesi AI, supaya nggak dikirim dua kali dan nggak ada yang kelewat. */
+  shown?: Record<string, { session: string; names: string[] }>;
+  /** Task lanjutan: apa yang dibawa dari task sebelumnya. */
+  parent?: Heritage | null;
+  /** Disisihin owner. Bukan persetujuan, dan bukan pembatalan. */
+  archivedAt?: number | null;
   state: State;
   resumeState: State | null;
   briefVersion: number;
@@ -372,6 +414,8 @@ export interface EventMeta {
   artifacts: string[];
   /** Cuma buat pesan yang dikirim ke peran lain. */
   status: "sent" | "delivered" | "failed" | null;
+  /** Gambar yang ikut dikirim ke penerimanya. */
+  images?: string[];
   /** Output teknis yang aman ditampilin, udah disensor. */
   detail?: string;
 }
@@ -387,7 +431,10 @@ export interface ProgressItem {
   status: "done" | "active" | "todo";
 }
 
-export type RoleState = "ready" | "working" | "queued" | "reviewing" | "waiting" | "blocked" | "offline" | "unavailable";
+export type RoleState = "available" | "thinking" | "working" | "reviewing" | "permission" | "paused" | "blocked" | "offline";
+export const ROLE_STATE: Record<RoleState, string> = {
+  available: "Available", thinking: "Thinking", working: "Working", reviewing: "Reviewing", permission: "Waiting for permission", paused: "Paused", blocked: "Blocked", offline: "Offline",
+};
 
 /** Kondisi satu peran, dihitung dari eksekusi yang beneran hidup, bukan dari status task. */
 export interface Activity {
@@ -398,6 +445,8 @@ export interface Activity {
   /** Kapan terakhir ada kabar dari prosesnya. */
   heard: number | null;
   task: { id: string; title: string; topic: string | null; stage: string; stageTitle: string; attempt: number } | null;
+  /** Obrolan tempat kejadiannya, kalau lagi ngerjain sesuatu. */
+  threadId: string | null;
   unread: number;
 }
 
@@ -611,12 +660,14 @@ export type Picture =
   | { state: "ready"; media: string; name: string; path: string | null }
   | { state: "locked"; folders: { path: string; label: string }[] }
   | { state: "remote"; host: string }
-  | { state: "cloud" | "missing" | "denied"; path: string }
+  | { state: "cloud" | "denied"; path: string }
+  | { state: "missing"; path: string }
   | { state: "blocked"; why: string };
 
 export const RUNNING: State[] = ["briefing", "working", "reviewing"];
 export const WAITING: State[] = ["brief_ready", "result_ready", "reconcile", "failed"];
 export const MAX_AUTO_REVISIONS = 2;
+export const MAX_IMAGES = 10;
 
 export const STATE_LABEL: Record<State, string> = {
   briefing: "Nyusun brief", brief_ready: "Menunggu persetujuan brief", working: "Dikerjakan", reviewing: "Direview",
@@ -801,3 +852,86 @@ export function rungs(t: Task, criterion: string): Rung[] {
   if (t.decision?.kind === "full" || (check?.by === "lu" && check.status === "pass")) out.push("accepted");
   return out;
 }
+
+export type NeedGroup = "permission" | "brief" | "result" | "technical";
+export const NEED_GROUP: Record<NeedGroup, string> = { permission: "Izin eksekusi", brief: "Persetujuan brief", result: "Review hasil", technical: "Kendala teknis" };
+
+/** Satu keputusan yang beneran masih nunggu owner. */
+export interface Need {
+  key: string;
+  group: NeedGroup;
+  taskId: string;
+  threadId: string;
+  title: string;
+  role: string;
+  kind: string;
+  why: string;
+  at: number;
+  actionId?: string;
+}
+
+/** Dihitung dari kondisi sekarang, jadi yang udah selesai, dibatalin, atau diarsipin otomatis nggak ikut. */
+export function needs(s: Pick<Snapshot, "tasks" | "actions" | "activeTaskId">): Need[] {
+  const out: Need[] = [];
+  for (const a of s.actions) {
+    const t = s.tasks.find((x) => x.id === a.taskId);
+    // Izin cuma berlaku selama proses yang mintanya masih hidup.
+    if (a.status !== "pending" || !t || s.activeTaskId !== t.id) continue;
+    out.push({ key: a.id, group: "permission", taskId: t.id, threadId: t.threadId, title: t.title, role: a.role, kind: "Nunggu izin", why: a.claim?.summary ?? a.tool, at: a.createdAt, actionId: a.id });
+  }
+  for (const t of s.tasks) {
+    if (t.archivedAt) continue;
+    const add = (group: NeedGroup, key: string, role: string, kind: string, why: string, at: number) =>
+      out.push({ key: `${t.id}:${key}`, group, taskId: t.id, threadId: t.threadId, title: t.title, role, kind, why, at });
+    const stuck = t.stages.find((x) => x.id === t.block?.stage) ?? t.stages.find((x) => x.status === "blocked") ?? t.stages.find((x) => x.status === "pending");
+    const who = stuck?.role ?? COORDINATOR;
+    if (t.state === "brief_ready") add("brief", `brief:${t.briefVersion}`, COORDINATOR, `Brief v${t.briefVersion} siap dicek`, t.brief?.goal ?? "", t.briefs.at(-1)?.at ?? t.updatedAt);
+    if (t.state === "result_ready") {
+      const n = tally(t);
+      const left = [n.fail && `${n.fail} gagal`, n.untested && `${n.untested} belum diuji`].filter(Boolean).join(", ");
+      add("result", `result:${t.briefVersion}:${t.reviews.length}`, t.stages.findLast((x) => x.attempt > 0)?.role ?? COORDINATOR, "Hasil siap direview", [t.reviews.at(-1)?.headline.replace(/([^.!?])$/, "$1."), left && `${left[0]!.toUpperCase()}${left.slice(1)}.`].filter(Boolean).join(" "), t.reviews.at(-1)?.at ?? t.updatedAt);
+    }
+    if (t.state === "reconcile") add("technical", "reconcile", who, "Ada aksi yang perlu dicek", "Aksinya sempat jalan, tapi hasilnya nggak ketahuan. App nggak bakal ngulang sendiri.", t.updatedAt);
+    if (t.state === "failed" || (t.state === "held" && t.stages.some((x) => x.status === "blocked"))) add("technical", `block:${t.block?.at ?? t.updatedAt}`, who, t.state === "failed" ? "Gagal di tengah jalan" : "Ketahan", [t.block?.what ?? t.error, t.block?.need].filter(Boolean).join(" "), t.block?.at ?? t.updatedAt);
+    // Yang dihentiin atau dijeda owner itu pilihan owner, jadi nggak ditagih.
+    if (t.state === "stopped" && t.error) add("technical", "stopped", who, "Berhenti sendiri", `${t.error} Bisa dilanjutin dari tahap yang sama.`, t.updatedAt);
+  }
+  return out;
+}
+
+export type NextKind = "running" | "resume" | "blocked" | "continue" | "decide" | "held" | "check";
+export interface Next {
+  kind: NextKind;
+  /** Kondisinya, dan apa yang bisa dilakuin. Dibaca owner dan ChatGPT. */
+  say: string;
+}
+
+/** Lanjutan yang masuk akal dari kondisi task sekarang. Selalu ada, jadi "lanjut" nggak pernah mentok di pesan error. */
+export function nextStep(t: Task): Next {
+  const left = t.stages.filter((x) => !["done", "held"].includes(x.status)).length;
+  switch (t.state) {
+    case "briefing": case "working": case "reviewing":
+      return { kind: "running", say: "Task ini udah jalan atau lagi antre, jadi nggak perlu dilanjutin lagi." };
+    case "stopped":
+      return { kind: "resume", say: `Task ini ${t.paused ? "dijeda" : "berhenti"}. Lanjutnya dari tahap yang sama, dan aksi yang udah jalan nggak diulang.` };
+    case "failed":
+      return { kind: "blocked", say: `Task ini gagal di tengah jalan. ${t.block?.what ?? t.error ?? ""}`.trim() };
+    case "held":
+      return t.stages.some((x) => x.status === "blocked")
+        ? { kind: "blocked", say: `Task ini ketahan. ${[t.block?.what ?? t.error, t.block?.need].filter(Boolean).join(" ")}`.trim() }
+        : { kind: "held", say: "Desainnya udah lu terima, dan tahap sisanya lu tahan. Lanjutnya lewat brief baru di task yang sama." };
+    case "reconcile":
+      return { kind: "check", say: "Ada aksi yang sempat jalan tapi hasilnya nggak ketahuan. Cek dulu, baru bisa lanjut." };
+    case "brief_ready":
+      return { kind: "decide", say: `Brief v${t.briefVersion} nunggu persetujuan lu. Begitu disetujuin, task-nya langsung jalan.` };
+    case "result_ready":
+      return { kind: "decide", say: `Hasilnya nunggu keputusan lu${left ? `, dan ${left} tahap belum jalan` : ""}. Pilih minta revisi kalau mau dilanjutin.` };
+    case "cancelled":
+      return { kind: "continue", say: "Task ini udah dibatalkan, jadi nggak dihidupin lagi. Bisa dilanjutin sebagai task baru yang bawa brief, hasil, bukti, dan catatan lamanya." };
+    case "done":
+      return { kind: "continue", say: "Task ini udah selesai. Kalau mau dikembangin, bikin task lanjutan yang bawa hasil dan catatannya." };
+  }
+}
+
+/** Task lanjutan yang masih kebuka, supaya nggak dibikin dua kali. */
+export const successor = (tasks: Task[], id: string) => tasks.find((t) => t.parent?.taskId === id && !["done", "cancelled"].includes(t.state));

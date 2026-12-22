@@ -3,6 +3,7 @@ import { type Action as Item, type Artifact, type RunRecord, stateLabel, type Ta
 import { Backups, Budget, Controls, PreflightList, Recovery, Runs } from "./Recovery.tsx";
 import { BriefMore, Rungs, Tally } from "./Task.tsx";
 import { clock, roomId } from "./Team.tsx";
+import { HeritageView, Lineage } from "./Next.tsx";
 import { DecisionCard } from "./Thread.tsx";
 import { UsedMemory } from "./Memory.tsx";
 import { Rich } from "./Rich.tsx";
@@ -136,6 +137,7 @@ export function TaskPanel({ task, recover = false }: { task: Task; recover?: boo
     <>
       <h2>{task.title}</h2>
       <p>{stateLabel(task, s)}. Task {task.id}. <Tally task={task} /></p>
+      <Lineage task={task} />
       {task.block && <p className="problem">{task.block.what} {task.block.need}</p>}
       <Controls task={task} />
       <section>
@@ -147,6 +149,7 @@ export function TaskPanel({ task, recover = false }: { task: Task; recover?: boo
       </section>
       <section><h3>Jatah dan kendala</h3><Budget task={task} /></section>
       {["result_ready", "held", "stopped", "failed"].includes(task.state) && task.stages.length > 0 && <Fold title="Usulan pemulihan" start={recover}><Recovery task={task} /></Fold>}
+      {task.parent && <Fold title="Dari task sebelumnya"><HeritageView h={task.parent} /></Fold>}
       <Fold title={`Backup (${s.backups.filter((b) => b.taskId === task.id).length})`}><Backups task={task} /></Fold>
       <Fold title="Eksekusi lokal"><Runs id={task.id} /></Fold>
       {Object.keys(task.preflight ?? {}).length > 0 && <Fold title="Cek kemampuan">{Object.entries(task.preflight!).map(([id, p]) => <div key={id} className="past"><strong>{task.stages.find((x) => x.id === id)?.title ?? id}</strong><small>{name(p.role)}, dicek {when(p.at)}</small><PreflightList rows={p.rows} /></div>)}</Fold>}

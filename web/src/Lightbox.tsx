@@ -21,7 +21,7 @@ export function Shown({ shot }: { shot: Shot }) {
   const [broken, setBroken] = useState(false);
   useEffect(() => void shots.set(ref.current!, shot));
   const show = () => {
-    const all = [...(ref.current!.closest("article, .composer") ?? document).querySelectorAll("img[data-shot]")];
+    const all = [...(ref.current!.closest("article, .composer, .attachbox, .need") ?? document).querySelectorAll("img[data-shot]")];
     view(all.map((el) => shots.get(el)!), all.indexOf(ref.current!));
   };
   const context = (e: MouseEvent) => {

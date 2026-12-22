@@ -45,16 +45,18 @@ export function setup(script: Script = {}, store = new Store(":memory:"), roles 
   const jobs: Job[] = [];
   const plans: PlanInput[] = [];
   const reviews: string[] = [];
+  const seen: { by: string; images: string[] }[] = [];
   const chats: ChatInput[] = [];
   const consults: ConsultInput[] = [];
   const worker: Worker = {
     status: async (r) => ({ state: script.status?.(r.id) ?? "ready", note: "login dulu" }),
     work: async (job, ctx) => {
       jobs.push(job);
+      seen.push({ by: job.role.id, images: job.images });
       ctx.remember(`sesi-${job.stage.id}`);
       return { report: `laporan ${job.stage.id}`, files: [], clips: [], ...(await script.work?.(job, ctx)) };
     },
-    consult: async (i) => (consults.push(i), script.consult?.(i) ?? `jawaban ${i.role.id}`),
+    consult: async (i, ctx) => (consults.push(i), ctx.remember(`ngobrol-${i.role.id}`), script.consult?.(i) ?? `jawaban ${i.role.id}`),
     oldChats: async () => [],
     transcript: async () => ({ title: "Lama", at: 0, lines: [], partial: false }),
     adopt: async (_id, role) => ({ session: "salinan", title: "Lama", lines: [{ lane: "lu", text: "warna atap?" }, { lane: role.id, text: "merah bata" }] }),
@@ -62,8 +64,8 @@ export function setup(script: Script = {}, store = new Store(":memory:"), roles 
   const agents: Agents = {
     workers: { codex: worker, claude: worker },
     coordinator: {
-      plan: async (_t, i) => (plans.push(i), (await script.plan?.(i)) ?? brief([stage("kode", "claude")])),
-      review: async (_t, _s, prompt) => (reviews.push(prompt), script.review?.(prompt) ?? verdict("pass")),
+      plan: async (_t, i, ctx) => (plans.push(i), ctx.remember("sesi-rencana"), (await script.plan?.(i)) ?? brief([stage("kode", "claude")])),
+      review: async (_t, _s, prompt, _c, images) => (reviews.push(prompt), seen.push({ by: "review", images }), script.review?.(prompt) ?? verdict("pass")),
       chat: async (i, ctx) => (chats.push(i), ctx.remember("sesi-chatgpt"), (await script.chat?.(i, ctx)) ?? answer("oke")),
     },
   };
@@ -73,17 +75,17 @@ export function setup(script: Script = {}, store = new Store(":memory:"), roles 
   const runner = new Runner(store, access, backups, undefined, script.runtimes);
   const ledger = new Ledger(store, { changed() {}, log: (taskId, lane, kind, text) => void store.addEvent({ taskId, lane, kind, text }), asked: (a) => flow.asked(a) }, access);
   const flow: Flow = new Flow(store, agents, roles, ledger, { changed() {}, event() {} }, memory, access, backups, runner);
-  const team = () => teamOf(store, roles.all().map((r) => ({ ...r, status: { state: script.status?.(r.id) ?? "ready", note: "", at: null } })), { run: flow.state().run, chats: chat.state().chats, queue: flow.state().queue, actions: store.openActions() });
+  const team = () => teamOf(store, roles.all().map((r) => ({ ...r, status: { state: script.status?.(r.id) ?? "ready", note: "", at: null } })), { run: flow.state().run, chats: chat.state().chats, queue: flow.state().queue, activeTaskId: flow.state().activeTaskId, actions: store.openActions() });
   const chat: Chat = new Chat(store, agents, roles, flow, { changed() {}, event() {} }, memory, access, team);
-  const wait = async (ok: () => boolean, what: string) => {
+  const wait = async (ok: () => boolean, what: string | (() => string)) => {
     for (const end = Date.now() + 10_000; Date.now() < end; ) {
       if (ok()) return;
       await new Promise((r) => setTimeout(r, 2));
     }
-    assert.fail(`mentok nunggu ${what}`);
+    assert.fail(`mentok nunggu ${typeof what === "string" ? what : what()}`);
   };
   const until = async (id: string, state: State) => {
-    await wait(() => store.task(id)!.state === state && flow.state().activeTaskId === null, `${state}, sekarang ${store.task(id)!.state}: ${store.task(id)!.error}`);
+    await wait(() => store.task(id)!.state === state && flow.state().activeTaskId === null, () => `${state}, sekarang ${store.task(id)!.state}: ${store.task(id)!.error}`);
     return store.task(id)!;
   };
   /** Bikin task dan setujui brief-nya. */
@@ -97,7 +99,7 @@ export function setup(script: Script = {}, store = new Store(":memory:"), roles 
     await wait(() => store.openActions().filter((a) => a.status === "pending").length >= n, "izin");
     return store.openActions().filter((a) => a.status === "pending");
   };
-  return { store, flow, chat, ledger, access, backups, runner, team, roles, jobs, plans, reviews, chats, consults, until, begin, pending, wait };
+  return { store, flow, chat, ledger, access, backups, runner, team, roles, jobs, plans, reviews, seen, chats, consults, until, begin, pending, wait };
 }
 
 export const act = (over: Partial<ActRequest> = {}): ActRequest => ({

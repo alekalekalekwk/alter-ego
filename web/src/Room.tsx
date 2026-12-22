@@ -1,8 +1,10 @@
 import { Fragment, useEffect, useState } from "react";
-import { type Action as Permission, COORDINATOR, type ProgressItem, type Task, type TimelineEvent } from "../../shared.ts";
+import { type Action as Permission, COORDINATOR, ROLE_STATE, type ProgressItem, type Task, type TimelineEvent } from "../../shared.ts";
+import { Shown } from "./Lightbox.tsx";
 import { Evidence } from "./Media.tsx";
+import { NextCard } from "./Next.tsx";
 import { Rich } from "./Rich.tsx";
-import { Avatar, clock, RunCard, STATE, useTick } from "./Team.tsx";
+import { Avatar, clock, RunCard, useTick } from "./Team.tsx";
 import { Action, Person, tint, useApp, useRole } from "./ui.tsx";
 import { load, post } from "./useStudio.ts";
 
@@ -13,16 +15,17 @@ export function RoomHead({ role: id }: { role: string }) {
   const a = s.team[id];
   useTick(!!a?.since);
   if (!a) return null;
+  const recent = a.task?.id ?? [...s.tasks].sort((x, y) => y.updatedAt - x.updatedAt).find((t) => t.stages.some((x) => x.role === id && x.attempt > 0))?.id;
   return (
     <div className="roomhead" style={tint(role.color)}>
       <Avatar id={id} state={a.state} />
       <div>
-        <p><strong>{role.name}</strong> {role.title} <span className={`chip ${a.state}`}>{STATE[a.state]}</span></p>
-        <small>{a.task ? `${a.task.topic ? `${a.task.topic} / ` : ""}${a.task.title}, ${a.task.stageTitle}` : a.state === "ready" ? "Lagi nggak megang task" : a.note}{a.since && `. Jalan ${clock(Date.now() - a.since)}`}</small>
-        {a.task && ["waiting", "blocked", "offline"].includes(a.state) && <small className="why">{a.note}</small>}
+        <p><strong>{role.name}</strong> {role.title} <span className={`chip ${a.state}`}>{ROLE_STATE[a.state]}</span></p>
+        <small>{a.task ? `${a.task.topic ? `${a.task.topic} / ` : ""}${a.task.title}, ${a.task.stageTitle}` : a.note}{a.since && `. Jalan ${clock(Date.now() - a.since)}`}</small>
+        {a.task && ["permission", "blocked", "offline", "working", "reviewing"].includes(a.state) && <small className={["working", "reviewing"].includes(a.state) ? "" : "why"}>{a.note}</small>}
       </div>
       <div className="tabs">
-        <button type="button" disabled={!a.task} onClick={() => a.task && panel({ kind: "task", id: a.task.id })}>Task sekarang</button>
+        <button type="button" disabled={!recent} onClick={() => recent && panel({ kind: "task", id: recent })}>{a.task ? "Task sekarang" : "Task terakhir"}</button>
         <button type="button" onClick={() => panel({ kind: "files", role: id })}>File</button>
         <button type="button" onClick={() => panel({ kind: "jobs", role: id })}>Riwayat</button>
       </div>
@@ -30,7 +33,7 @@ export function RoomHead({ role: id }: { role: string }) {
   );
 }
 
-type Block = { key: number; events: TimelineEvent[]; kind: "steps" | "progress" | "one" };
+type Block = { key: number; events: TimelineEvent[]; kind: "steps" | "progress" | "pics" | "one" };
 
 /** Langkah teknis digabung, dan daftar progres cuma ditampilin versi terakhirnya. */
 export function blocks(events: TimelineEvent[]): Block[] {
@@ -45,6 +48,10 @@ export function blocks(events: TimelineEvent[]): Block[] {
       const last = out.findLast((b) => b.kind !== "progress");
       if (last?.kind === "steps" && last.events[0]!.taskId === e.taskId && last.events[0]!.lane === e.lane) last.events.push(e);
       else out.push({ key: e.id, events: [e], kind: "steps" });
+    } else if (e.kind === "image") {
+      const last = out.at(-1);
+      if (last?.kind === "pics" && last.events[0]!.taskId === e.taskId && last.events[0]!.lane === e.lane) last.events.push(e);
+      else out.push({ key: e.id, events: [e], kind: "pics" });
     } else out.push({ key: e.id, events: [e], kind: "one" });
   }
   return out;
@@ -59,6 +66,7 @@ export function RoomEntry({ block, role, threadId, newest }: { block: Block; rol
   const name = (id: string) => (id === "lu" ? "Lu" : id === "app" ? "Duo Studio" : (s.roles.find((r) => r.id === id)?.name ?? id));
   if (block.kind === "steps") return <Steps events={block.events} live={newest && s.run?.role === role && s.run.taskId === e.taskId} />;
   if (block.kind === "progress") return <Progress items={JSON.parse(e.text)} />;
+  if (block.kind === "pics") return <div className={`entry ${e.lane === "lu" ? "mine" : ""}`}><div className="body"><div className={block.events.length > 1 ? "multi" : ""}>{block.events.map((x, i) => <Shown key={x.id} shot={{ src: `/images/${x.text}`, name: `Gambar ${i + 1}`, alt: `Gambar ${i + 1} dari ${e.lane === "lu" ? "owner" : name(e.lane)}` }} />)}</div></div></div>;
   if (e.kind === "run") return <Ran id={e.text} />;
   if (e.kind === "permit") return <PermitRow id={e.text} />;
   if (e.kind === "intent") return <Choice event={e} threadId={threadId} />;
@@ -74,12 +82,15 @@ export function RoomEntry({ block, role, threadId, newest }: { block: Block; rol
   return (
     <div className={`entry ${other ? "order" : ""}`}>
       <Person id={sender} note={type ? `${type}${sender === COORDINATOR || other ? ` ke ${name(e.meta!.to)}` : e.meta!.type === "result" || e.meta!.type === "answer" ? ` ke ${name(e.meta!.to)}` : ""}` : undefined} />
-      <div className="body"><Long text={text} id={e.id} whole={!other && e.meta?.type !== "result"} /></div>
+      <div className="body"><Long text={text} id={e.id} whole={!other && e.meta?.type !== "result"} />{e.meta?.images && <Sent images={e.meta.images} />}</div>
       {e.meta?.status && SENT[e.meta.status] && <small className="why">{SENT[e.meta.status]}</small>}
       {e.meta?.type === "result" && task && e.meta.artifacts.length > 0 && <Shots task={task} e={e} />}
     </div>
   );
 }
+
+/** Gambar yang ikut dikirim ke peran ini. */
+export const Sent = ({ images }: { images: string[] }) => <div className="sentpics">{images.map((n, i) => <Shown key={n} shot={{ src: `/images/${n}`, name: n, alt: `Lampiran ${i + 1}` }} />)}</div>;
 
 function Shots({ task, e }: { task: Task; e: TimelineEvent }) {
   if (!e.meta?.stage || !task.artifacts.some((a) => e.meta!.artifacts.includes(a.id) && a.kind !== "file")) return null;
@@ -149,6 +160,7 @@ function PermitRow({ id }: { id: string }) {
 const DONE: Record<string, string> = { note: "Dicatat buat task yang jalan.", scope: "Masuk antrean perubahan brief.", task: "Dijadiin task baru, nunggu brief dari ChatGPT.", pause: "Jeda diminta.", stop: "Dihentiin.", resume: "Dilanjutin.", talk: "Cuma obrolan." };
 export function Choice({ event: e, threadId }: { event: TimelineEvent; threadId: string }) {
   const { s } = useApp();
+  if (e.text.startsWith('{"intent":"next"')) return <NextCard event={e} threadId={threadId} />;
   const { intent, text, taskId, action } = JSON.parse(e.text) as { intent: string; text: string; taskId: string | null; action?: "resume" | "stop" };
   const task = s.tasks.find((t) => t.id === taskId);
   const pick = (what: string) => () => post(`threads/${threadId}/choose`, { eventId: e.id, what });

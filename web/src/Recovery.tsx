@@ -1,6 +1,10 @@
 import { useEffect, useState } from "react";
 import { type Backup, type CheckRow, MAX_AUTO_REVISIONS, type RunRecord, type Task } from "../../shared.ts";
 import type { Recovery as Proposal } from "../../server/recovery.ts";
+import { NoteBox } from "./Attach.tsx";
+import { clear, peek, ready, useDraft } from "./drafts.ts";
+import { Cancel } from "./Inbox.tsx";
+import { ContinueButton } from "./Next.tsx";
 import { RunCard } from "./Team.tsx";
 import { Action, Dialog, List, useApp, when } from "./ui.tsx";
 import { load, post } from "./useStudio.ts";
@@ -25,7 +29,9 @@ export function Controls({ task }: { task: Task }) {
   const [asking, setAsking] = useState(false);
   const done = task.stages.filter((x) => x.report);
   const [stage, setStage] = useState(done.at(-1)?.id ?? "");
-  const [note, setNote] = useState("");
+  const key = `bukti:${task.id}`;
+  const draft = useDraft(key);
+  const [dropping, setDropping] = useState(false);
   const live = ["briefing", "working", "reviewing"].includes(task.state);
   const stuck = task.stages.find((x) => x.id === task.block?.stage) ?? task.stages.find((x) => x.status === "blocked" || x.status === "running") ?? task.stages.find((x) => x.status === "pending");
   const others = stuck && OPEN.includes(task.state) ? s.roles.filter((r) => r.via && r.id !== stuck.role && r.id !== "chatgpt" && stuck.tools.every((c) => r.can.includes(c))) : [];
@@ -38,15 +44,19 @@ export function Controls({ task }: { task: Task }) {
         {again && <Action className="primary" run={() => post(`tasks/${task.id}/resume`)}>{task.state === "stopped" ? "Lanjutkan" : "Ulangi tahap yang gagal"}</Action>}
         {["result_ready", "held"].includes(task.state) && done.length > 0 && <button type="button" onClick={() => setAsking(true)}>Minta bukti</button>}
         {others.map((r) => <Action key={r.id} run={() => post(`tasks/${task.id}/reassign`, { stage: stuck!.id, role: r.id })}>Pindahin {stuck!.title} ke {r.name}</Action>)}
+        {["cancelled", "done"].includes(task.state) && <ContinueButton task={task} />}
+        {!live && s.activeTaskId !== task.id && task.state !== "reconcile" && (task.archivedAt || !["cancelled", "done"].includes(task.state)) && <Action run={() => post(`tasks/${task.id}/archive`, { on: !task.archivedAt })}>{task.archivedAt ? "Balikin dari arsip" : "Arsipkan"}</Action>}
+        {["brief_ready", ...OPEN].includes(task.state) && <button type="button" onClick={() => setDropping(true)}>Batalkan…</button>}
       </div>
       {task.checkpoint && <small>Checkpoint {when(task.checkpoint.at)}, {task.checkpoint.files.length} file dicatat. Kalau ada yang berubah waktu dilanjutin, worker dikasih tahu.</small>}
+      {dropping && <Cancel task={task} onClose={() => setDropping(false)} />}
       {asking && (
-        <Dialog title="Minta bukti" onClose={() => setAsking(false)}>
+        <Dialog title="Minta bukti" drop onClose={() => setAsking(false)}>
           <h2>Bukti apa yang kurang?</h2>
           <p>Worker cuma diminta bukti, bukan ngulang kerjaannya. Jatah revisi kreatif nggak kepotong.</p>
           <label className="field">Tahap<select value={stage} onChange={(e) => setStage(e.target.value)}>{done.map((x) => <option key={x.id} value={x.id}>{x.title}</option>)}</select></label>
-          <textarea rows={4} aria-label="Bukti yang kurang" value={note} onChange={(e) => setNote(e.target.value)} placeholder="Contoh: gambar kaki kanan di detik 2,4 sampai 3" />
-          <div className="row end"><Action className="primary" disabled={!note.trim()} run={() => post(`tasks/${task.id}/evidence`, { stage, note }).then(() => setAsking(false))}>Minta bukti</Action></div>
+          <NoteBox k={key} rows={4} label="Bukti yang kurang" placeholder="Contoh: gambar kaki kanan di detik 2,4 sampai 3" />
+          <div className="row end"><Action className="primary" disabled={!draft.text.trim() || draft.pics.some((p) => p.state === "loading")} run={() => post(`tasks/${task.id}/evidence`, { stage, note: draft.text, images: ready(peek(key)) }).then(() => (clear(key), setAsking(false)))}>Minta bukti</Action></div>
         </Dialog>
       )}
     </section>

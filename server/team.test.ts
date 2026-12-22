@@ -36,10 +36,10 @@ test("alur dua peran: penugasan, koreksi, dan hasil masuk ke chat peran yang ben
   await s.chat.send(main, "auto", "bikinin lampu dong", []).done;
   const id = s.store.tasks()[0]!.id;
   await s.until(id, "brief_ready");
-  assert.equal(s.team().claude!.state, "ready");
+  assert.equal(s.team().claude!.state, "available");
   s.flow.approveBrief(id, 1);
   await s.wait(() => s.flow.state().run?.role === "claude", "Claude jalan");
-  assert.deepEqual([s.team().claude!.state, s.team().astra!.state, s.team().chatgpt!.state], ["working", "queued", "ready"]);
+  assert.deepEqual([s.team().claude!.state, s.team().astra!.state, s.team().chatgpt!.state], ["working", "available", "available"]);
 
   // Pindah chat dan ngobrol nggak ngehentiin worker, dan status dijawab dari catatan app.
   const before = s.consults.length + s.chats.length;
@@ -99,7 +99,7 @@ test("satu izin yang sama di semua tampilan, dan cuma jalan sekali", async () =>
   const id = await s.begin();
   const [a] = await s.pending();
   assert.equal(room(s, "claude").find((e) => e.kind === "permit")!.text, a!.id);
-  assert.equal(s.team().claude!.state, "waiting");
+  assert.deepEqual([s.team().claude!.state, s.team().chatgpt!.state], ["permission", "available"]);
   const both = await Promise.allSettled([s.flow.decide(a!.id, a!.hash, true), s.flow.decide(a!.id, a!.hash, true)]);
   assert.deepEqual(both.map((b) => b.status).sort(), ["fulfilled", "rejected"]);
   await s.until(id, "result_ready");
@@ -157,7 +157,7 @@ test("ngobrol sama ChatGPT waktu worker jalan nggak mulai produksi kedua", async
   assert.equal(most, 1);
 });
 
-test("jeda lewat perintah terstruktur dari ChatGPT, lanjut dan stop nunggu owner", async () => {
+test("jeda dan lanjut lewat ChatGPT: jalan kalau owner emang nyuruh, selain itu nunggu klik", async () => {
   const g = gate();
   let action: "pause" | "resume" = "pause";
   const s = setup({ work: () => g.wait.then(() => ({})), chat: () => answer("oke", { control: { action, task: s.store.tasks()[0]!.id } }) });
@@ -170,7 +170,9 @@ test("jeda lewat perintah terstruktur dari ChatGPT, lanjut dan stop nunggu owner
   g.open();
   await s.until(id, "stopped");
   action = "resume";
-  await s.chat.send(threadId, "auto", "lanjutin dong", []).done;
+  assert.equal(s.team().claude!.state, "paused");
+  // ChatGPT minta lanjut, padahal owner cuma nanya. Nggak boleh jalan sendiri.
+  await s.chat.send(threadId, "auto", "kalau dilanjutin aman nggak?", []).done;
   assert.equal(s.store.task(id)!.state, "stopped");
   s.chat.choose(threadId, s.store.events(threadId).findLast((e) => e.kind === "intent")!.id, "resume");
   await s.until(id, "result_ready");
@@ -189,7 +191,7 @@ test("restart: riwayat peran, hubungan task, dan status tetap ada, eksekusi ngga
   s.flow.recover(s.ledger.recover());
   s.chat.rooms();
   assert.equal(s.store.task(id)!.state, "stopped");
-  assert.equal(s.team().claude!.state, "blocked");
+  assert.equal(s.team().claude!.state, "available");
   assert.ok(room(s, "claude").some((e) => e.meta?.type === "assignment" && e.meta.taskId === id));
   assert.equal(s.jobs.length, 0);
   assert.equal(s.store.threads().filter((t) => t.role === "claude").length, 1);

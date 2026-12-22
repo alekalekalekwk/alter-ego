@@ -1,8 +1,11 @@
 import { useCallback, useEffect, useState } from "react";
-import type { Thread as Topic } from "../../shared.ts";
+import { needs, type Thread as Topic } from "../../shared.ts";
 import { Permissions } from "./Access.tsx";
-import { Composer, loadDrafts } from "./Composer.tsx";
+import { DropZone } from "./Attach.tsx";
+import { Composer } from "./Composer.tsx";
+import { loadDrafts } from "./drafts.ts";
 import { Icon } from "./icons.tsx";
+import { Inbox } from "./Inbox.tsx";
 import { Lightbox, type Shot } from "./Lightbox.tsx";
 import { Memory } from "./Memory.tsx";
 import { ContextPanel, CoordPanel, FilesPanel, JobsPanel, RunPanel, TaskPanel } from "./Panel.tsx";
@@ -10,8 +13,8 @@ import { Permit } from "./Permit.tsx";
 import { Search, type Source } from "./Search.tsx";
 import { type Edit, EditDialog, Topics, useThreadMenu } from "./Sidebar.tsx";
 import { Thread } from "./Thread.tsx";
-import { type Act, Dialog, type Item, Menu, type PanelId, Studio, useApp, useWidth } from "./ui.tsx";
-import { needs, useAlerts } from "./useAlerts.ts";
+import { type Act, Dialog, type Item, Menu, type PanelId, Studio, Toast, useApp, useWidth } from "./ui.tsx";
+import { useAlerts } from "./useAlerts.ts";
 import { TeamList } from "./Team.tsx";
 import { useStudio } from "./useStudio.ts";
 
@@ -28,6 +31,7 @@ export function App() {
   const [inbox, setInbox] = useState(false);
   const [panel, setPanel] = useState<PanelId>(null);
   const [edit, setEdit] = useState<Edit | null>(null);
+  const [goal, setGoal] = useState<{ id: string; n: number } | null>(null);
   const [shots, setShots] = useState<{ items: Shot[]; at: number } | null>(null);
   const [popup, setPopup] = useState<{ items: Item[]; x: number; y: number; n: number } | null>(null);
   const [said, setSaid] = useState<{ text: string; undo?: () => Promise<unknown> } | null>(null);
@@ -55,6 +59,11 @@ export function App() {
     setPanel((p) => (p?.kind === "context" ? p : null));
     if (innerWidth < 960) setSide(false);
   }, []);
+  // Task yang baru dibikin bisa belum ada di kabar terakhir dari server, jadi obrolannya dibuka begitu datanya sampai.
+  const target = goal ? s?.tasks.find((t) => t.id === goal.id)?.threadId : undefined;
+  useEffect(() => {
+    if (target) open(target);
+  }, [goal?.n, target]);
   useEffect(() => {
     const fn = (e: KeyboardEvent) => {
       if (!e.metaKey || e.altKey || e.ctrlKey) return;
@@ -69,6 +78,20 @@ export function App() {
     addEventListener("keydown", fn);
     return () => removeEventListener("keydown", fn);
   }, [open]);
+  useEffect(() => {
+    // File yang jatuh di luar area lampiran nggak boleh kebuka gantiin isi app.
+    const fn = (e: DragEvent) => {
+      if (e.defaultPrevented || !e.dataTransfer || !["Files", "text/uri-list"].some((t) => e.dataTransfer!.types.includes(t))) return;
+      e.preventDefault();
+      if (e.type === "dragover") e.dataTransfer.dropEffect = "none";
+    };
+    addEventListener("dragover", fn);
+    addEventListener("drop", fn);
+    return () => {
+      removeEventListener("dragover", fn);
+      removeEventListener("drop", fn);
+    };
+  }, []);
   useEffect(() => {
     if (!error) return;
     const t = setTimeout(() => setError(null), 9_000);
@@ -85,6 +108,8 @@ export function App() {
       return false;
     }
   };
+
+  const go = (id: string) => setGoal({ id, n: Date.now() });
 
   const menu = (items: Item[], x: number, y: number, native = false) => {
     if (native && window.duo) void window.duo.menu(items.map((i) => i.label)).then((n) => items[n] && act(items[n].run));
@@ -110,7 +135,7 @@ export function App() {
     : null;
 
   return (
-    <Studio.Provider value={{ s, act, open, panel: setPanel, permit: setPermit, menu, view: (items, at) => setShots({ items, at }), notice: (text, undo) => setSaid({ text, undo }) }}>
+    <Studio.Provider value={{ s, act, open, go, panel: setPanel, permit: setPermit, menu, view: (items, at) => setShots({ items, at }), notice: (text, undo) => setSaid({ text, undo }) }}>
       <div className={`app ${side ? "" : "noside"}`}>
         {side && (
           <nav className="side" aria-label="Percakapan">
@@ -129,7 +154,7 @@ export function App() {
           </nav>
         )}
         {side && width < 960 && <button type="button" className="shade" aria-label="Tutup sidebar" onClick={() => setSide(false)} />}
-        <main>
+        <main data-drop>
           <header className="bar">
             <button type="button" className="iconbtn" title="⇧⌘S" aria-label={side ? "Tutup sidebar" : "Buka sidebar"} onClick={() => setSide(!side)}><Icon name="panel" /></button>
             <p><span>{thread?.role ? "Tim produksi" : (thread?.topic ?? s.project)}</span><b title={thread?.title}>{page ?? thread?.title ?? "Obrolan baru"}</b></p>
@@ -137,8 +162,9 @@ export function App() {
             <button type="button" className="ctx" aria-pressed={panel?.kind === "context"} onClick={() => setPanel(panel?.kind === "context" ? null : { kind: "context" })}>Konteks<Icon name="book" /></button>
           </header>
           {!online && <p className="offline" role="alert">Sambungan ke app putus. Yang kelihatan ini kondisi terakhir.</p>}
-          {inMemory ? <Memory /> : inAccess ? <Permissions /> : thread ? <Thread key={thread.id} thread={thread} online={online} /> : (
+          {inMemory ? <Memory /> : inAccess ? <Permissions /> : thread ? <Thread key={thread.id} thread={thread} online={online} goal={goal} /> : (
             <div className="hero">
+              <DropZone k="" />
               <p>{s.project}</p>
               <h1>Mau garap apa hari ini?</h1>
               <Composer key="baru" threadId={null} focus />
@@ -149,21 +175,13 @@ export function App() {
         {content && docked && <aside className="panel" aria-label="Detail"><button type="button" className="x" aria-label="Tutup panel" onClick={() => setPanel(null)}><Icon name="close" /></button>{content}</aside>}
         {content && !docked && <Dialog title="Detail" className="panel" onClose={() => setPanel(null)}>{content}</Dialog>}
         {search && <Search key={search} start={search} onClose={() => setSearch(null)} />}
-        {inbox && (
-          <Dialog title="Butuh keputusan" className="search" onClose={() => setInbox(false)}>
-            <h2>Butuh keputusan</h2>
-            <ul className="hits">
-              {waiting.map((n) => <li key={n.key}><button type="button" onClick={() => { n.actionId ? setPermit(n.actionId) : open(n.threadId); setInbox(false); }}><strong>{n.text}</strong><span>{n.who ? s.roles.find((r) => r.id === n.who)?.name : (s.threads.find((t) => t.id === n.threadId)?.topic ?? "")}</span></button></li>)}
-              {!waiting.length && <li className="empty">Nggak ada yang nunggu lu.</li>}
-            </ul>
-          </Dialog>
-        )}
+        {inbox && <Inbox onClose={() => setInbox(false)} />}
         {asking && <Permit key={asking.id} item={asking} onClose={() => setPermit(null)} />}
         {edit && <EditDialog key={`${edit.kind}${edit.id}`} edit={edit} selected={selected} onClose={() => setEdit(null)} />}
         {shots && <Lightbox items={shots.items} start={shots.at} onClose={() => setShots(null)} />}
         {popup && <Menu key={popup.n} {...popup} onClose={() => setPopup((p) => (p === popup ? null : p))} />}
-        {said && <div className="toast calm" role="status">{said.text}{said.undo && <button type="button" onClick={() => { void said.undo!(); setSaid(null); }}>Urungkan</button>}<button type="button" className="iconbtn" aria-label="Tutup kabar" onClick={() => setSaid(null)}><Icon name="close" /></button></div>}
-        {error && <div className="toast" role="alert">{error}<button type="button" aria-label="Tutup pesan" onClick={() => setError(null)}><Icon name="close" /></button></div>}
+        {said && <Toast key={said.text} className="calm" role="status">{said.text}{said.undo && <button type="button" onClick={() => { void said.undo!(); setSaid(null); }}>Urungkan</button>}<button type="button" className="iconbtn" aria-label="Tutup kabar" onClick={() => setSaid(null)}><Icon name="close" /></button></Toast>}
+        {error && <Toast key={error} role="alert">{error}<button type="button" aria-label="Tutup pesan" onClick={() => setError(null)}><Icon name="close" /></button></Toast>}
       </div>
     </Studio.Provider>
   );

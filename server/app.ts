@@ -3,7 +3,7 @@ import { type IncomingMessage, type ServerResponse, createServer } from "node:ht
 import type { AddressInfo } from "node:net";
 import { extname, resolve, sep } from "node:path";
 import { z } from "zod";
-import { type AccessLevel, type AccessTerm, CATEGORIES, COORDINATOR, type OpId, type OpPolicy, type MemoryDoc, type RoleStatus, type Snapshot, type Thread, type ThreadNote, type TimelineEvent, type VisualProposal } from "../shared.ts";
+import { type AccessLevel, type AccessTerm, CATEGORIES, COORDINATOR, MAX_IMAGES, type OpId, type OpPolicy, type MemoryDoc, type RoleStatus, type Snapshot, type Thread, type ThreadNote, type TimelineEvent, type VisualProposal } from "../shared.ts";
 import { Access } from "./access.ts";
 import type { Agents } from "./agents.ts";
 import { ensureArtDirection, oldVersions, readArtDirection, readOldVersion, saveArtDirection } from "./art-direction.ts";
@@ -12,7 +12,7 @@ import { DATA, PORT, WEB, WORKSPACE } from "./config.ts";
 import { BadAction } from "./errors.ts";
 import { Backups } from "./backup.ts";
 import { Flow } from "./flow.ts";
-import { isImage, saveUpload } from "./images.ts";
+import { heicToJpeg, isHeic, isImage, saveUpload } from "./images.ts";
 import { History } from "./import.ts";
 import { Ledger } from "./ledger.ts";
 import { type Hit as MemoryHit, Library } from "./library.ts";
@@ -27,7 +27,7 @@ import { Store } from "./store.ts";
 import { backfill, roomOf, seen, teamOf } from "./team.ts";
 import { dismiss, propose, proposals } from "./writeback.ts";
 
-const Images = z.array(z.string().refine(isImage)).max(6).default([]);
+const Images = z.array(z.string().refine(isImage)).max(MAX_IMAGES).default([]);
 const Id = z.string().min(1).max(100);
 const Note = z.string().max(20_000);
 const Body = {
@@ -38,12 +38,15 @@ const Body = {
   edit: z.object({ eventId: z.number().int(), text: Note }),
   ref: z.object({ eventId: z.number().int(), src: z.string().min(1).max(4_000) }),
   folder: z.object({ eventId: z.number().int(), src: z.string().min(1).max(4_000), folder: z.string().min(2).max(2_000) }),
+  url: z.object({ url: z.string().min(8).max(4_000) }),
   what: z.object({ what: z.string().min(1).max(2_000) }),
   shown: z.object({ image: z.string().refine(isImage).optional(), taskId: Id.optional(), artifactId: Id.optional() }),
   draft: z.object({ id: z.string().max(100), text: Note, images: Images }),
   version: z.object({ version: z.number().int() }),
   accept: z.object({ kind: z.enum(["full", "partial"]) }),
-  revise: z.object({ note: Note, who: Id.default("auto") }),
+  revise: z.object({ note: Note, who: Id.default("auto"), images: Images }),
+  next: z.object({ note: Note.default(""), images: Images }),
+  archive: z.object({ on: z.boolean() }),
   attest: z.object({ criterion: Id, status: z.enum(["pass", "fail", "untested"]), note: Note.default("") }),
   pause: z.object({ on: z.boolean() }),
   decide: z.object({
@@ -57,7 +60,7 @@ const Body = {
   }),
   policy: z.object({ op: z.enum(["inspect", "checksum", "backup", "python", "luau", "node", "media", "report"] satisfies OpId[]), policy: z.enum(["off", "ask", "task", "project"] satisfies OpPolicy[]) }),
   choose: z.object({ eventId: z.number().int(), what: z.enum(["note", "scope", "task", "pause", "stop", "resume", "talk"]) }),
-  evidence: z.object({ stage: Id, note: Note }),
+  evidence: z.object({ stage: Id, note: Note, images: Images }),
   reassign: z.object({ stage: Id, role: Id }),
   recover: z.object({ rounds: z.number().int().min(0).max(10), allowRun: z.array(Id).max(20), reason: z.string().trim().min(3).max(500) }),
   backup: z.object({ paths: z.array(z.string().min(1).max(2_000)).min(1).max(200), label: z.string().max(120).default("Backup dari owner"), big: z.boolean().default(false) }),
@@ -89,17 +92,21 @@ async function body(req: IncomingMessage): Promise<unknown> {
   }
 }
 
-async function upload(req: IncomingMessage): Promise<string> {
+async function bytes(req: IncomingMessage, max: number): Promise<Buffer> {
   // Tipe image/* juga nggak bisa dikirim form dari situs lain.
   if (!req.headers["content-type"]?.startsWith("image/")) throw new BadAction("Cuma bisa gambar.");
   const chunks: Buffer[] = [];
   let size = 0;
   for await (const chunk of req) {
     size += chunk.length;
-    if (size > 8 * 1024 * 1024) throw new BadAction("Gambarnya kegedean. Maksimal 8 MB.");
+    if (size > max * 1024 * 1024) throw new BadAction(`Gambarnya kegedean. Maksimal ${max} MB.`);
     chunks.push(chunk);
   }
-  const name = saveUpload(Buffer.concat(chunks));
+  return Buffer.concat(chunks);
+}
+
+async function upload(req: IncomingMessage): Promise<string> {
+  const name = saveUpload(await bytes(req, 15));
   if (!name) throw new BadAction("Gambarnya harus PNG, JPG, atau WebP.");
   return name;
 }
@@ -180,7 +187,7 @@ export function start({ roles, build, simulation = false, onStop }: { roles: Rol
       ? { state: "unavailable" as const, note: "Belum punya konektor.", at: null }
       : (store.get<RoleStatus>(`role:${r.id}`) ?? { state: "unknown" as const, note: "", at: null }),
   }));
-  const team = () => teamOf(store, withStatus(), { run: flow.state().run, chats: chat.state().chats, queue: flow.state().queue, actions: store.openActions() });
+  const team = () => teamOf(store, withStatus(), { run: flow.state().run, chats: chat.state().chats, queue: flow.state().queue, activeTaskId: flow.state().activeTaskId, actions: store.openActions() });
 
   // Banyak perubahan bisa datang barengan. Cukup kirim kondisi terakhirnya.
   let queued = false;
@@ -302,6 +309,7 @@ export function start({ roles, build, simulation = false, onStop }: { roles: Rol
     if (kind === "threads" && id && action === "coordination") return store.coordination(id);
     if (kind === "tasks" && id && action === "events") return store.events(id);
     if (kind === "tasks" && id && action === "recovery") return flow.recovery(id);
+    if (kind === "tasks" && id && action === "heritage") return flow.heritage(id);
     if (kind === "tasks" && id && action === "runs") return store.runs(id, 200);
     if (kind === "tasks" && id && action === "backups") return store.backups(id);
     if (kind === "runs" && id) return store.runOf(id);
@@ -371,7 +379,7 @@ export function start({ roles, build, simulation = false, onStop }: { roles: Rol
       if (action === "branch") return { threadId: chat.branch(id, Body.event.parse(data).eventId) };
       if (action === "task") {
         const e = eventIn(id, Body.event.parse(data).eventId);
-        return flow.create(id, e.kind === "proposal" ? JSON.parse(e.text).request : e.text);
+        return flow.create(id, e.kind === "proposal" ? JSON.parse(e.text).request : e.text, chat.imagesOf(id, e.id));
       }
       if (!action) return patchThread(id, Body.thread.parse(data)), changed(), ok;
     }
@@ -379,9 +387,16 @@ export function start({ roles, build, simulation = false, onStop }: { roles: Rol
       if (action === "approve") return flow.approveBrief(id, Body.version.parse(data).version), ok;
       if (action === "accept") return flow.accept(id, Body.accept.parse(data).kind), ok;
       if (action === "revise") {
-        const { note, who } = Body.revise.parse(data);
-        return flow.revise(id, note, who), ok;
+        const { note, who, images } = Body.revise.parse(data);
+        return flow.revise(id, note, who, images), ok;
       }
+      if (action === "continue") {
+        const { note, images } = Body.next.parse(data);
+        const { task, made } = await flow.continueAs(id, note, images);
+        return { id: task.id, threadId: task.threadId, made };
+      }
+      if (action === "archive") return flow.archive(id, Body.archive.parse(data).on), ok;
+      if (action === "recheck") return flow.recheck(id);
       if (action === "check") {
         const { criterion, status, note } = Body.attest.parse(data);
         return flow.attest(id, criterion, status, note), ok;
@@ -389,8 +404,8 @@ export function start({ roles, build, simulation = false, onStop }: { roles: Rol
       if (action === "pause") return flow.pause(id, Body.pause.parse(data).on), ok;
       if (action === "stop") return flow.stop(id), ok;
       if (action === "evidence") {
-        const { stage, note } = Body.evidence.parse(data);
-        return flow.evidence(id, stage, note), ok;
+        const { stage, note, images } = Body.evidence.parse(data);
+        return flow.evidence(id, stage, note, images), ok;
       }
       if (action === "reassign") {
         const { stage, role } = Body.reassign.parse(data);
@@ -500,6 +515,15 @@ export function start({ roles, build, simulation = false, onStop }: { roles: Rol
         return file(res, WEB, path === "/" ? "/index.html" : path);
       }
       if (req.method === "POST" && api === "api") {
+        if (parts[0] === "images" && parts[1] === "heic") {
+          const raw = await bytes(req, 40);
+          if (!isHeic(raw)) throw new BadAction("Isinya bukan foto HEIC.");
+          return res.writeHead(200, { "content-type": "image/jpeg" }).end(await heicToJpeg(raw));
+        }
+        if (parts[0] === "images" && parts[1] === "url") {
+          const { url: from } = Body.url.parse(await body(req));
+          return res.writeHead(200, { "content-type": "application/octet-stream", "x-content-type-options": "nosniff" }).end(await pictures.grab(from));
+        }
         if (parts[0] === "images") return json(res, 200, { name: await upload(req) });
         const out = await post(parts, await body(req));
         return out === undefined ? json(res, 404, { error: "Nggak ketemu." }) : json(res, 200, out);

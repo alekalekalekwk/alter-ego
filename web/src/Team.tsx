@@ -1,11 +1,8 @@
 import { useEffect, useState } from "react";
-import { COORDINATOR, type Activity, type RoleState, type RunRecord, stateLabel, type Task } from "../../shared.ts";
+import { COORDINATOR, type Activity, ROLE_STATE, type RoleState, type RunRecord, stateLabel, type Task } from "../../shared.ts";
 import { Icon, type IconName } from "./icons.tsx";
 import { tint, useApp, useRole } from "./ui.tsx";
 
-export const STATE: Record<RoleState, string> = {
-  ready: "Ready", working: "Working", queued: "Queued", reviewing: "Reviewing", waiting: "Waiting for approval", blocked: "Blocked", offline: "Offline", unavailable: "Unavailable",
-};
 const GLYPH: Record<string, IconName> = { chatgpt: "compass", claude: "code", astra: "box", horror: "eye", audio: "wave" };
 
 export function Avatar({ id, state }: { id: string; state?: RoleState }) {
@@ -27,12 +24,15 @@ export function TeamList({ selected }: { selected: string | null }) {
           const to = roomId(s, r.id);
           if (!a || !to) return null;
           const unread = r.id === COORDINATOR ? (s.unread[to] ?? 0) : a.unread;
-          const calm = a.state === "ready";
+          // Waktu lagi kerja, yang ditampilin kerjaannya. Selain itu cukup statusnya.
+          const busy = a.state === "working" || a.state === "reviewing";
+          // ChatGPT bisa lagi kerja di obrolan lain, jadi kliknya ke tempat kejadiannya.
+          const here = r.id === COORDINATOR && a.state !== "available" && a.threadId && s.threads.some((t) => t.id === a.threadId) ? a.threadId : to;
           return (
             <li key={r.id}>
-              <button type="button" aria-current={selected === to || undefined} onClick={() => open(to)} title={`${STATE[a.state]}. ${a.note}`}>
+              <button type="button" aria-current={selected === to || undefined} onClick={() => open(here)} title={`${r.title}. ${ROLE_STATE[a.state]}: ${a.note}`}>
                 <Avatar id={r.id} state={a.state} />
-                <span><b>{r.name}</b><small className={a.state}>{calm ? r.title : ["waiting", "blocked"].includes(a.state) ? STATE[a.state] : `${STATE[a.state]}, ${a.note.replace(/^Antre: /, "")}`}</small></span>
+                <span><b>{r.name}</b><small className={a.state}>{busy ? <><span className="sr">{ROLE_STATE[a.state]}: </span>{a.note}</> : ROLE_STATE[a.state]}</small></span>
                 {unread > 0 && <em aria-label={`${unread} belum dibaca`}>{unread}</em>}
               </button>
             </li>
@@ -66,14 +66,14 @@ export function ActivityCard({ task }: { task: Task }) {
   const a: Activity | undefined = s.team[who];
   const n = stage ? task.stages.indexOf(stage) + 1 : 0;
   const other = s.tasks.find((t) => t.id === s.activeTaskId && t.id !== task.id);
-  const mine = a?.task?.id === task.id && a.state !== "ready";
+  const mine = a?.task?.id === task.id && a.state !== "available";
   useTick(!!live);
   return (
     <div className="activity" style={tint(role.color)} role="status">
-      <Avatar id={who} state={mine ? a.state : "queued"} />
+      <Avatar id={who} state={mine ? a.state : undefined} />
       <div>
         <p><strong>{role.name}</strong> {role.title}</p>
-        <p className="now">{mine ? a.note : other ? `Antre, nunggu "${other.title}" selesai` : stateLabel(task, s)}</p>
+        <p className="now">{mine ? (a.state === "permission" ? `Nunggu izin: ${a.note}` : a.note) : other ? `Antre, nunggu "${other.title}" selesai` : stateLabel(task, s)}</p>
         <small>{stage && `Tahap ${n} dari ${task.stages.length}, ${stage.title}`}{live && `. Jalan ${clock(Date.now() - live.since)}`}</small>
       </div>
       <div className="row">

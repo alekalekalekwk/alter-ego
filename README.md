@@ -20,7 +20,7 @@ Codex dan Claude Code harus udah login di Mac ini. Kalau mau pakai Studio, buka 
 
 Tiap peran punya chat permanen di sidebar, di bagian **Tim produksi**. ChatGPT tetap chat utama: isinya obrolan, brief, kartu aktivitas, dan laporan akhir. Langkah teknis, tes, izin, dan brief perbaikan ada di chat peran yang ngerjain.
 
-- **Status** (Working, Queued, Reviewing, Waiting for approval, Blocked, Offline) dihitung dari proses yang beneran hidup, bukan dari status task.
+- **Status** (Available, Thinking, Working, Reviewing, Waiting for permission, Paused, Blocked, Offline) dihitung dari proses yang beneran hidup. Brief dan hasil yang nunggu lu nggak ngubah status AI, adanya di **Butuh keputusan**.
 - **Nanya progres** di chat peran dijawab app dari catatannya, tanpa manggil model dan tanpa ganggu worker.
 - **Ngasih arahan** waktu worker sibuk munculin pilihan: catatan, ubah scope, task baru, atau cuma ngobrol. Produksi tetap satu tahap di satu waktu.
 - **Riwayat koordinasi** nampilin pesan antarperan beserta status sampainya.
@@ -36,6 +36,15 @@ Obrolan cuma bisa baca, dan isinya nggak pernah dianggap izin.
 - **Kelola obrolan** lewat tombol titik tiga atau klik kanan di sidebar. Yang dihapus pindah ke Sampah dan bisa dipulihin lewat Cari. Task, aset, dan keputusan nggak ikut kehapus.
 - **Lanjutkan chat lama** nyalin chat Codex atau Claude Code yang tersimpan di Mac ini, lengkap dengan ingatannya. Yang asli nggak berubah.
 - **Pintasan:** `⌘N` obrolan baru, `⌘K` cari, `⇧⌘S` sidebar, `⌘V` tempel gambar, `Enter` kirim, `Shift+Enter` baris baru, `Esc` tutup.
+
+## Lampiran gambar
+
+Seret gambar dari Finder, browser, atau app lain ke obrolan, chat peran, atau kotak revisi. `⌘V` dan tombol lampiran juga bisa. Jenisnya PNG, JPG, WebP, dan HEIC, maksimal 10 sekali kirim.
+
+- Gambarnya masuk draf dulu, nggak langsung kekirim. Isinya dicek di Mac ini, HEIC diubah pakai `sips`, dan metadata foto dibuang.
+- Salinannya disimpan di `data/images`, jadi tetap ada walau file aslinya pindah.
+- Waktu ChatGPT nanya peran lain atau bikin task, gambarnya ikut dikirim sebagai gambar, sekali buat tiap sesi.
+- Gambar dari web yang cuma ngasih alamat baru diambil setelah lu klik **Ambil**.
 
 ## Gambar di pesan
 
@@ -78,7 +87,9 @@ Contoh `data/memory.json`:
 4. Tiap hasil balik ke ChatGPT buat direview. Kalau kurang, dia nulis brief perbaikan. Maksimal dua putaran otomatis per versi brief.
 5. **Lu terima, minta revisi, atau terima desainnya aja** sambil nahan pemasangan.
 
-Sebelum tahap mulai, app nyoba dulu kemampuan yang dibutuhin. Kalau alatnya kurang, task ditahan dengan alasannya, dan jatah revisi nggak kepotong: revisi kreatif, kendala teknis, dan permintaan bukti dihitung terpisah. Task bisa dijeda, dilanjutin dari checkpoint, atau dipindahin ke peran lain. **Usulan pemulihan** nunjukin jatah mana yang habis gara-gara alat, dan baru berlaku setelah disetujui.
+Sebelum tahap mulai, app nyoba dulu kemampuan yang dibutuhin. Kalau alatnya kurang, task ditahan dengan alasannya, dan jatah revisi nggak kepotong: revisi kreatif, kendala teknis, dan permintaan bukti dihitung terpisah. Task bisa dijeda, dilanjutin dari checkpoint, atau dipindahin ke peran lain. **Task yang dibatalkan atau selesai** bisa dilanjutin sebagai task baru yang bawa brief, file, review, kendala, dan kriteria yang udah lulus. Checksum-nya dicocokin lagi, dan yang berubah harus diuji ulang. Task lamanya nggak berubah, dan izin serta persetujuannya nggak ikut. Bilang "gas lanjut" di obrolan juga bisa: app yang nentuin dilanjutin, dicek kendalanya, atau ditawarin task baru.
+
+**Butuh keputusan** cuma nampilin yang masih berlaku, dikelompokin per jenis. Task bisa diarsipin tanpa dianggap setuju atau batal. **Usulan pemulihan** nunjukin jatah mana yang habis gara-gara alat, dan baru berlaku setelah disetujui.
 
 Kriteria cuma bisa lulus kalau app megang bukti yang cocok. Gerak butuh video, perilaku Play butuh aksi Play yang tercatat, bunyi dan rasa main dinilai lu. Selain itu statusnya "belum diuji".
 
@@ -127,7 +138,7 @@ codex mcp login elevencreative
 - `workspace/tasks/<id>/`: catatan task dan paket serah terima.
 - `workspace/assets/<id>/`: model, video, dan audio tiap task.
 - `data/`: riwayat, izin, gambar, dan salinan tiap versi bukti.
-- `server/flow.ts` ngejalanin rencana, `ledger.ts` izin, `evidence.ts` aturan bukti, `memory.ts` serah terima, `library.ts` index catatan, `recall.ts` pemilihan konteks, `chat.ts` obrolan, `pictures.ts` gambar di pesan, `team.ts` status dan chat peran, `access.ts` izin folder, `runner.ts` dan `sandbox.ts` eksekusi lokal, `backup.ts`, `verify.ts` cek bukti, `preflight.ts` cek kemampuan, `recovery.ts` usulan pemulihan, `director.ts` dan `claude.ts` sambungan ke AI.
+- `server/flow.ts` ngejalanin rencana, `ledger.ts` izin, `evidence.ts` aturan bukti, `memory.ts` serah terima, `library.ts` index catatan, `recall.ts` pemilihan konteks, `chat.ts` obrolan, `pictures.ts` gambar di pesan, `team.ts` status dan chat peran, `access.ts` izin folder, `runner.ts` dan `sandbox.ts` eksekusi lokal, `backup.ts`, `verify.ts` cek bukti, `preflight.ts` cek kemampuan, `recovery.ts` usulan pemulihan, `heritage.ts` warisan task lanjutan, `director.ts` dan `claude.ts` sambungan ke AI.
 - `fixtures/`: AI palsu buat simulasi dan tes.
 - `desktop/`: jendela app Mac dan skrip buat ngerakitnya.
 

@@ -1,6 +1,11 @@
+import { execFile } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { promisify } from "node:util";
 import { DATA } from "./config.ts";
+import { BadAction } from "./errors.ts";
 
 const EXT: Record<string, string> = { "image/png": "png", "image/jpeg": "jpg", "image/webp": "webp" };
 
@@ -34,4 +39,18 @@ export function readImage(name: string) {
   return { mime: mime as "image/png" | "image/jpeg" | "image/webp", data: readFileSync(imagePath(name)).toString("base64") };
 }
 
+/** Foto iPhone. Browser nggak bisa buka formatnya, jadi diubah di Mac ini pakai alat bawaan macOS. */
+export const isHeic = (b: Buffer) => b.toString("latin1", 4, 8) === "ftyp" && /^(hei[cxms]|hev[cxms]|mif1|msf1)$/.test(b.toString("latin1", 8, 12));
 
+export async function heicToJpeg(data: Buffer): Promise<Buffer> {
+  const dir = await mkdtemp(`${tmpdir()}/duo-heic-`);
+  try {
+    await writeFile(`${dir}/a.heic`, data);
+    await promisify(execFile)("/usr/bin/sips", ["-s", "format", "jpeg", "-s", "formatOptions", "92", `${dir}/a.heic`, "--out", `${dir}/a.jpg`], { timeout: 30_000 });
+    return await readFile(`${dir}/a.jpg`);
+  } catch {
+    throw new BadAction("Foto HEIC-nya rusak atau nggak bisa diubah ke JPG.");
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+}

@@ -3,6 +3,7 @@ import type { Decision, Role, Stage, Task } from "../shared.ts";
 import { readArtDirection } from "./art-direction.ts";
 import { WORKSPACE } from "./config.ts";
 import { criteriaFor } from "./evidence.ts";
+import { heritageText } from "./heritage.ts";
 import { TOOL_NAMES } from "./plan.ts";
 import type { Store } from "./store.ts";
 
@@ -37,7 +38,7 @@ export function agreedBrief(task: Task): string {
 }
 
 /** Paket lengkap buat satu worker. Isinya persis yang dikirim, dan owner bisa ngelihatnya. */
-export function handoff(store: Store, task: Task, stage: Stage, role: Role, memory = "", able = ""): string {
+export function handoff(store: Store, task: Task, stage: Stage, role: Role, memory = "", able = "", images = 0): string {
   const now = new Map(task.stages.map((s) => [s.id, s.attempt]));
   const files = task.artifacts.filter((a) => a.kind !== "image" && now.get(a.stage) === a.attempt);
   const before = task.stages.filter((s) => s.report && s.id !== stage.id);
@@ -52,6 +53,8 @@ export function handoff(store: Store, task: Task, stage: Stage, role: Role, memo
     ["Ringkasan obrolan yang relevan", task.brief!.context_summary],
     ["Arah visual proyek", readArtDirection()],
     ["File acuan", list(task.brief!.references)],
+    ...(images ? [["Gambar dari owner", `${images} gambar ikut dilampirin di pesan ini. Lihat langsung isinya, jangan cuma nebak dari teks.`] as [string, string]] : []),
+    ...(task.parent ? [["Dari task sebelumnya", heritageText(task.parent)] as [string, string]] : []),
     ...(memory ? [["Dari catatan proyek", memory.replace(/^#/gm, "##")] as [string, string]] : []),
     ["Hasil tahap sebelumnya", before.map((s) => `### ${s.title} (percobaan ${s.attempt})\n\n${s.report}`).join("\n\n")],
     ["File dari tahap sebelumnya", list(files.map((f) => `${f.name}, sha256 ${f.hash.slice(0, 12)}, tahap ${f.stage} percobaan ${f.attempt}`))],

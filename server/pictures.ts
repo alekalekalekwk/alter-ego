@@ -175,10 +175,24 @@ export class Pictures {
   }
 
   private async remote(to: string): Promise<Picture> {
-    let url = secure(to);
+    const url = secure(to);
     if (!url) return { state: "blocked", why: "Cuma gambar dari alamat https biasa yang bisa dimuat." };
     if (!this.hosts().includes(url.hostname)) return { state: "remote", host: url.hostname };
-    const name = basename(url.pathname) || url.hostname;
+    const got = await this.download(to);
+    return Buffer.isBuffer(got) ? this.keep(got, basename(url.pathname) || url.hostname, null) : got;
+  }
+
+  /** Ambil satu gambar yang barusan diizinin owner lewat klik. Situsnya nggak ikut diizinin buat seterusnya. */
+  async grab(to: string): Promise<Buffer> {
+    const got = await this.download(to);
+    if (!Buffer.isBuffer(got)) throw new BadAction(got.state === "blocked" ? got.why : "Gambarnya nggak bisa diambil dari alamat itu.");
+    if (!imageType(got)) throw new BadAction("Isi alamat itu bukan gambar.");
+    return got;
+  }
+
+  private async download(to: string): Promise<Buffer | Extract<Picture, { state: "blocked" | "missing" }>> {
+    let url = secure(to);
+    if (!url) return { state: "blocked", why: "Cuma gambar dari alamat https biasa yang bisa dimuat." };
     try {
       const signal = AbortSignal.timeout(15_000);
       for (let hop = 0; hop < 4; hop++) {
@@ -198,7 +212,7 @@ export class Pictures {
           if (size > MAX_REMOTE) return { state: "blocked", why: "Gambarnya lebih dari 20 MB." };
           parts.push(part);
         }
-        return this.keep(Buffer.concat(parts), name, null);
+        return Buffer.concat(parts);
       }
       return { state: "blocked", why: "Alamatnya dialihin ke tempat yang nggak aman." };
     } catch {

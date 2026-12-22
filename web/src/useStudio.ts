@@ -12,25 +12,6 @@ export const post = <T = unknown>(path: string, data: unknown = {}): Promise<T> 
 
 export const load = <T,>(path: string): Promise<T> => fetch(`/api/${path}`).then(read<T>);
 
-/** Kecilin gambar dulu di browser: lebih cepat dikirim, dan metadata lokasi foto ikut kebuang. */
-export async function upload(file: File): Promise<string> {
-  const bitmap = await createImageBitmap(file).catch(() => {
-    throw new Error(`${file.name} nggak kebaca sebagai gambar.`);
-  });
-  const scale = Math.min(1, 1600 / Math.max(bitmap.width, bitmap.height));
-  const canvas = document.createElement("canvas");
-  canvas.width = Math.max(1, Math.round(bitmap.width * scale));
-  canvas.height = Math.max(1, Math.round(bitmap.height * scale));
-  const g = canvas.getContext("2d")!;
-  g.fillStyle = "#fff";
-  g.fillRect(0, 0, canvas.width, canvas.height);
-  g.drawImage(bitmap, 0, 0, canvas.width, canvas.height);
-  bitmap.close();
-  const blob = await new Promise<Blob | null>((r) => canvas.toBlob(r, "image/jpeg", 0.9));
-  if (!blob) throw new Error("Gambarnya gagal diproses.");
-  return fetch("/api/images", { method: "POST", headers: { "content-type": "image/jpeg" }, body: blob }).then(read<{ name: string }>).then((o) => o.name);
-}
-
 /** Jawaban yang lagi ditulis, per obrolan. */
 export interface Partial { threadId: string; lane: string; text: string }
 const writers = new Set<(p: Partial) => void>();

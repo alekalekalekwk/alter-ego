@@ -11,7 +11,7 @@ test("brief, tahap, review, dan cuma dua titik yang nunggu owner", async () => {
   await s.until(id, "brief_ready");
   assert.equal(s.jobs.length, 0);
   s.flow.approveBrief(id, 1);
-  assert.throws(() => s.flow.approveBrief(id, 1), /pindah tahap/);
+  assert.throws(() => s.flow.approveBrief(id, 1), /sekarang .+\./);
   await s.until(id, "result_ready");
   s.flow.accept(id, "full");
   const t = await s.until(id, "done");
@@ -177,7 +177,7 @@ test("aksi yang hasilnya nggak pasti nahan task sampai owner ngecek", async () =
   await s.flow.decide(a!.id, a!.hash, true);
   await s.until(id, "reconcile");
   assert.equal(s.store.actions(id)[0]!.status, "unknown");
-  assert.throws(() => s.flow.resume(id), /pindah tahap/);
+  assert.throws(() => s.flow.resume(id), /sekarang .+\./);
   s.flow.reconcile(a!.id, true);
   const t = await s.until(id, "stopped");
   assert.match(t.stages[0]!.note!, /udah jalan, jangan diulang/);

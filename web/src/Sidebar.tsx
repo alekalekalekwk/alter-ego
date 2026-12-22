@@ -1,5 +1,5 @@
 import { type MouseEvent, useEffect, useRef, useState } from "react";
-import { RUNNING, type Snapshot, type Thread as Topic, WAITING } from "../../shared.ts";
+import { needs, RUNNING, type Snapshot, type Thread as Topic } from "../../shared.ts";
 import { Icon } from "./icons.tsx";
 import { type Act, Dialog, type Item, useApp } from "./ui.tsx";
 import { post } from "./useStudio.ts";
@@ -36,9 +36,10 @@ export function Topics({ selected, edit }: { selected: string | null; edit: (e: 
   const { s, open, menu } = useApp();
   const items = useThreadMenu(edit);
   const shown = s.threads.filter((t) => !t.archived && !t.role);
+  const asks = new Set(needs(s).map((n) => n.threadId));
   const row = (t: Topic) => {
     const tasks = s.tasks.filter((x) => x.threadId === t.id);
-    const wait = tasks.some((x) => WAITING.includes(x.state)) || s.actions.some((a) => a.threadId === t.id);
+    const wait = asks.has(t.id);
     const run = s.chats.some((c) => c.threadId === t.id) || tasks.some((x) => RUNNING.includes(x.state));
     const more = (e: MouseEvent<HTMLButtonElement>) => {
       const b = e.currentTarget.getBoundingClientRect();
@@ -72,7 +73,7 @@ export function Topics({ selected, edit }: { selected: string | null; edit: (e: 
 const busyIn = (s: Snapshot, id: string) => [
   ...(s.chats.some((c) => c.threadId === id) ? ["AI masih ngejawab di obrolan ini. Jawabannya tetap diselesaiin."] : []),
   ...s.tasks.filter((t) => t.threadId === id && RUNNING.includes(t.state)).map((t) => `Task "${t.title}" masih jalan dan nggak ikut berhenti. Kalau butuh keputusan, tetap muncul di "Butuh keputusan".`),
-  ...s.tasks.filter((t) => t.threadId === id && WAITING.includes(t.state)).map((t) => `Task "${t.title}" masih nunggu keputusan lu, dan tetap ada di "Butuh keputusan".`),
+  ...needs(s).filter((n) => n.threadId === id).map((n) => `Task "${n.title}" masih nunggu keputusan lu, dan tetap ada di "Butuh keputusan".`),
 ];
 
 export function EditDialog({ edit, selected, onClose }: { edit: Edit; selected: string | null; onClose: () => void }) {

@@ -1,4 +1,4 @@
-import { type Action, type Activity, COORDINATOR, type EventMeta, type ProgressItem, type Role, type RoleStatus, type Run, RUNNING, type Stage, type Task, type TimelineEvent } from "../shared.ts";
+import { type Action, type Activity, COORDINATOR, type EventMeta, type ProgressItem, type Role, type RoleStatus, type Run, type RunRecord, type Stage, type Task, type TimelineEvent } from "../shared.ts";
 import type { Store } from "./store.ts";
 
 export const roomOf = (role: string) => `role-${role}`;
@@ -22,50 +22,58 @@ interface Live {
   chats: { threadId: string; lane: string }[];
   queue: string[];
   actions: Action[];
+  /** Task yang prosesnya lagi hidup di app ini. */
+  activeTaskId: string | null;
 }
 
 const at = (t: Task, s: Stage | null | undefined, topic: string | null): Activity["task"] => ({ id: t.id, title: t.title, topic, stage: s?.id ?? "", stageTitle: s?.title ?? "", attempt: s?.attempt ?? 0 });
 
-/** Status tiap peran. "working" cuma kalau ada panggilan ke provider yang belum balik. */
+/** Yang lagi dikerjain, dari laporan langkah worker sendiri. Kalau nggak ada, dari langkah teknis terakhirnya. */
+function doing(store: Store, run: Run, s: Stage | undefined): string {
+  if (run.kind === "plan") return "Nyusun brief";
+  if (run.kind === "review") return `Ngecek ${s?.title ?? "hasil"}`;
+  const job: RunRecord | undefined = store.runs(run.taskId, 5).find((r) => r.status === "running" && r.role === run.role);
+  if (job) return `${job.title}${job.progress ? `, ${job.progress.done}/${job.progress.total}` : ""}`;
+  const step = s && progressOf(store, run.taskId, s.id, s.attempt).find((x) => x.status === "active");
+  return step?.text ?? (run.what ? stepText(run.what) : (s?.title ?? "Ngerjain tahapnya"));
+}
+
+/** Peran yang kerjaannya lagi berhenti. Hasil yang belum sempat direview tetap punya yang bikin, kecuali review-nya sendiri yang gagal. */
+function holder(t: Task): string {
+  if (t.resumeState === "briefing" || (t.resumeState === "reviewing" && t.state === "failed")) return COORDINATOR;
+  return (t.stages.find((x) => x.status === "review") ?? t.stages.find((x) => x.id === t.block?.stage) ?? t.stages.find((x) => x.status === "blocked") ?? t.stages.find((x) => x.status === "pending"))?.role ?? COORDINATOR;
+}
+
+/**
+ * Status tiap peran, cuma dari apa yang beneran lagi terjadi. Brief dan hasil yang nunggu owner bukan aktivitas AI,
+ * jadi adanya di antrean keputusan. Jeda dan kendala cuma ditampilin dari task terakhir peran itu, bukan task lama.
+ */
 export function teamOf(store: Store, roles: (Role & { status: RoleStatus })[], live: Live): Record<string, Activity> {
   const tasks = store.tasks();
+  const recent = [...tasks].sort((a, b) => b.updatedAt - a.updatedAt);
   const topic = (t: Task) => store.thread(t.threadId)?.topic ?? null;
-  const open = tasks.filter((t) => !["done", "cancelled"].includes(t.state));
   const out: Record<string, Activity> = {};
   for (const r of roles) {
     const unread = r.id === COORDINATOR ? 0 : store.unread({ room: r.id }, seen(store, roomOf(r.id)));
-    const make = (state: Activity["state"], note: string, task: Activity["task"] = null, since: number | null = null, heard: number | null = null) => (out[r.id] = { state, note, since, heard, task, unread });
+    const make = (state: Activity["state"], note: string, more: Partial<Activity> = {}) => (out[r.id] = { state, note, since: null, heard: null, task: null, threadId: null, ...more, unread });
     const run = live.run?.role === r.id ? live.run : null;
-    const asked = live.actions.find((a) => a.role === r.id && ["pending", "checking"].includes(a.status));
-    const mine = open.filter((t) => t.stages.some((s) => s.role === r.id));
-    const latest = mine[0];
-    const current = latest && at(latest, latest.stages.find((s) => s.role === r.id && s.status !== "done") ?? latest.stages.findLast((s) => s.role === r.id), topic(latest));
-    if (!r.via) make("unavailable", "Belum punya konektor");
-    else if (run) {
-      const t = store.task(run.taskId)!;
-      const task = at(t, t.stages.find((s) => s.id === run.stage), topic(t));
-      if (asked) make("waiting", `Nunggu izin: ${asked.claim?.summary ?? asked.tool}`, task, run.since, run.heard);
-      else if (run.kind === "review") make("reviewing", `Ngecek ${task!.stageTitle}`, task, run.since, run.heard);
-      else make("working", run.kind === "plan" ? "Nyusun brief" : run.what ? stepText(run.what) : task!.stageTitle, task, run.since, run.heard);
-    } else if (asked) make("waiting", `Nunggu izin: ${asked.claim?.summary ?? asked.tool}`, current ?? null);
-    else if (live.chats.some((c) => c.lane === r.id)) make("working", "Lagi ngejawab chat", null);
-    else if (r.status.state === "unavailable") make("offline", r.status.note || "Nggak nyambung", current ?? null);
-    else {
-      const stuck = mine.find((t) => {
-        const s = t.stages.find((x) => x.status === "blocked" || x.status === "running") ?? t.stages.find((x) => x.status === "pending" || x.status === "review");
-        return s?.role === r.id && (["stopped", "failed", "reconcile"].includes(t.state) || (t.state === "held" && s.status === "blocked"));
-      });
-      const queued = mine.find((t) => RUNNING.includes(t.state) && t.stages.some((s) => s.role === r.id && s.status === "pending"));
-      const checked = mine.find((t) => t.state === "reviewing" && t.stages.some((s) => s.role === r.id && s.status === "review"));
-      const owner = r.id === COORDINATOR ? open.find((t) => ["brief_ready", "result_ready"].includes(t.state)) : undefined;
-      const lined = r.id === COORDINATOR ? open.find((t) => live.queue.includes(t.id) && ["briefing", "reviewing"].includes(t.state)) : undefined;
-      if (stuck) make("blocked", stuck.state === "reconcile" ? "Ada aksi yang perlu lu cek" : (stuck.error ?? "Task berhenti, nunggu lu lanjutin"), at(stuck, stuck.stages.find((s) => s.role === r.id && s.status !== "done"), topic(stuck)));
-      else if (queued) make("queued", `Antre: ${queued.stages.find((s) => s.role === r.id && s.status === "pending")!.title}`, at(queued, queued.stages.find((s) => s.role === r.id && s.status === "pending"), topic(queued)));
-      else if (lined) make("queued", `Antre: ${lined.title}`, at(lined, null, topic(lined)));
-      else if (owner) make("waiting", `${owner.state === "brief_ready" ? "Brief" : "Hasil"} nunggu keputusan lu: ${owner.title}`, at(owner, null, topic(owner)));
-      else if (checked) make("ready", "Hasilnya lagi dicek ChatGPT", current ?? null);
-      else make("ready", r.title, current ?? null);
-    }
+    const asked = live.actions.find((a) => a.role === r.id && a.taskId === live.activeTaskId && ["pending", "checking"].includes(a.status));
+    const talk = live.chats.find((c) => c.lane === r.id);
+    const last = recent.find((t) => !["done"].includes(t.state) && (r.id === COORDINATOR ? holder(t) === r.id : t.stages.some((s) => s.role === r.id && (s.attempt > 0 || s.status === "blocked")) || (t.paused && holder(t) === r.id)));
+    const on = (t: Task, s: Stage | null | undefined): Partial<Activity> => ({ task: at(t, s, topic(t)), threadId: t.threadId });
+    if (!r.via) make("offline", "Belum punya konektor");
+    else if (run || asked) {
+      const t = store.task(run?.taskId ?? asked!.taskId)!;
+      const s = t.stages.find((x) => x.id === (run?.stage ?? asked?.stage));
+      const more = { ...on(t, s), since: run?.since ?? null, heard: run?.heard ?? null };
+      if (asked) make("permission", asked.claim?.summary ?? asked.tool, more);
+      else make(run!.kind === "review" ? "reviewing" : "working", doing(store, run!, s), more);
+    } else if (talk) make("thinking", "Lagi nyusun jawaban", { threadId: talk.threadId });
+    else if (r.status.state === "unavailable") make("offline", r.status.note || "Nggak nyambung");
+    else if (last && !last.archivedAt && holder(last) === r.id && last.state === "stopped" && last.paused) make("paused", `Dijeda: ${last.title}`, on(last, last.stages.find((s) => s.role === r.id && s.status !== "done")));
+    else if (last && !last.archivedAt && holder(last) === r.id && (["failed", "reconcile"].includes(last.state) || (last.state === "held" && last.stages.some((s) => s.status === "blocked")))) {
+      make("blocked", last.state === "reconcile" ? "Ada aksi yang perlu lu cek" : (last.block?.what ?? last.error ?? "Ketahan"), on(last, last.stages.find((s) => s.id === last.block?.stage) ?? last.stages.find((s) => s.role === r.id && s.status !== "done")));
+    } else make("available", "Siap diajak ngobrol");
   }
   return out;
 }
@@ -123,7 +131,7 @@ export function statusText(store: Store, name: string, a: Activity): string {
   const t = a.task && store.task(a.task.id);
   const s = t?.stages.find((x) => x.id === a.task!.stage);
   const HEAD: Record<Activity["state"], string> = {
-    working: "lagi kerja", reviewing: "lagi ngecek hasil", waiting: "nunggu lu", blocked: "ketahan", queued: "lagi antre", ready: "lagi nganggur", offline: "nggak nyambung", unavailable: "belum terhubung",
+    working: "lagi kerja", thinking: "lagi mikir", reviewing: "lagi ngecek hasil", permission: "nunggu izin lu", paused: "lagi dijeda", blocked: "ketahan", available: "lagi nganggur", offline: "nggak nyambung",
   };
   const lines = [`**${name} ${HEAD[a.state]}.** ${a.note}.`];
   if (t && s) {

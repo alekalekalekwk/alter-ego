@@ -39,12 +39,14 @@ export function settle(task: Task, stage: Stage, review: Review, actions: Action
   const checks = criteriaFor(task, stage).map((c): Check => {
     const said = review.checks.find((x) => x.criterion === c.id);
     const old = task.checks[c.id];
-    if (old?.by === "lu" && !old.stale) return old;
+    if ((old?.by === "lu" || old?.from) && !old.stale) return old;
     const base = { criterion: c.id, by: "chatgpt", at: review.at };
     // Pemeriksaan app sendiri menang dari penilaian model. Lulus nggak bisa cuma karena worker bilang lulus.
     const proof = c.verify && task.proofs?.[c.id];
     if (c.verify && proof?.state === "failed") return { ...base, status: "fail", note: `Dicek app: ${proof.note}` };
     if (c.verify && proof?.state !== "verified" && said?.status !== "fail") return { ...base, status: "untested", note: proof?.note ?? "App belum meriksa buktinya." };
+    // Yang nggak disebut lagi di review tahap berikutnya tetap pakai penilaian lamanya, selama hasilnya belum berubah.
+    if (!said && old && !old.stale) return old;
     if (!said) return { ...base, status: "untested", note: "Nggak ada penilaian dari ChatGPT." };
     if (said.status === "pass" && !proven(task, c.evidence, actions)) return { ...base, status: "untested", note: NEED[c.evidence] };
     return { ...base, status: said.status, note: said.note };
